@@ -1,0 +1,49 @@
+import { Controller, Post, Body, Get, Delete, Param, UseGuards, HttpCode, HttpStatus } from '@nestjs/common';
+import { AuthService } from './services/auth.service.js';
+import { RequestOtpDto } from './dto/request-otp.dto.js';
+import { VerifyOtpDto } from './dto/verify-otp.dto.js';
+import { AuthGuard } from './guards/auth.guard.js';
+import { CurrentUser, CurrentToken } from './decorators/current-user.decorator.js';
+import type { User, UserProfile } from '../generated/prisma/client.js';
+
+@Controller('auth')
+export class AuthController {
+  constructor(private readonly authService: AuthService) {}
+
+  @Post('request-otp')
+  @HttpCode(HttpStatus.OK)
+  async requestOtp(@Body() dto: RequestOtpDto) {
+    return this.authService.requestOtp(dto);
+  }
+
+  @Post('verify-otp')
+  @HttpCode(HttpStatus.OK)
+  async verifyOtp(@Body() dto: VerifyOtpDto) {
+    return this.authService.verifyOtp(dto);
+  }
+
+  @Post('logout')
+  @UseGuards(AuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async logout(@CurrentToken() token: string) {
+    await this.authService.logout(token);
+    return { success: true, message: 'Logged out successfully' };
+  }
+
+  @Get('sessions')
+  @UseGuards(AuthGuard)
+  async getSessions(@CurrentUser() user: User & { profile: UserProfile | null }) {
+    const sessions = await this.authService.listSessions(user.id);
+    return { sessions };
+  }
+
+  @Delete('sessions/:id')
+  @UseGuards(AuthGuard)
+  async revokeSession(
+    @CurrentUser() user: User & { profile: UserProfile | null },
+    @Param('id') sessionId: string,
+  ) {
+    const revoked = await this.authService.revokeSession(user.id, sessionId);
+    return { success: revoked };
+  }
+}

@@ -1,0 +1,527 @@
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// Infrastructure metadata only. Business entities are planned, not implemented.
+model SystemMetadata {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  key       String   @unique @db.VarChar(100)
+  value     String?  @db.VarChar(500)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("system_metadata")
+}
+
+enum UserRole {
+  USER
+  ADMIN
+}
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+  DEACTIVATED
+}
+
+model User {
+  paymentOrders PaymentOrder[]
+  id            String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  phone         String         @unique @db.VarChar(20)
+  role          UserRole       @default(USER)
+  status        UserStatus     @default(ACTIVE)
+  createdAt     DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime       @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  profile                  UserProfile?
+  sessions                 Session[]
+  enrollments              Enrollment[]
+  lessonProgress           LessonProgress[]
+  bookings                 Booking[]
+  liveSessionRegistrations LiveSessionRegistration[]
+  reminderPreferences      ReminderPreference[]
+
+  @@map("users")
+}
+
+model UserProfile {
+  id                   String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId               String   @unique @map("user_id") @db.Uuid
+  name                 String   @db.VarChar(100)
+  email                String?  @db.VarChar(255)
+  notificationsEnabled Boolean  @default(false) @map("notifications_enabled")
+  bio                  String?  @db.VarChar(500)
+  avatarUrl            String?  @map("avatar_url") @db.VarChar(500)
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_profiles")
+}
+
+model Session {
+  id        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash") @db.VarChar(64)
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(6)
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz(6)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([tokenHash])
+  @@map("sessions")
+}
+
+model OtpChallenge {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  phone       String    @db.VarChar(20)
+  codeHash    String    @map("code_hash") @db.VarChar(64)
+  attempts    Int       @default(0)
+  maxAttempts Int       @default(5) @map("max_attempts")
+  resendAt    DateTime  @map("resend_at") @db.Timestamptz(6)
+  expiresAt   DateTime  @map("expires_at") @db.Timestamptz(6)
+  consumedAt  DateTime? @map("consumed_at") @db.Timestamptz(6)
+  metadata    Json?     @db.JsonB
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([phone])
+  @@map("otp_challenges")
+}
+
+enum PublicationStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+enum DifficultyLevel {
+  BEGINNER
+  INTERMEDIATE
+  ADVANCED
+  ALL_LEVELS
+}
+
+enum EnrollmentStatus {
+  ACTIVE
+  REVOKED
+}
+
+enum AccessSource {
+  FREE
+  VERIFIED_PURCHASE
+  ADMIN_GRANT
+}
+
+enum CompletionStatus {
+  IN_PROGRESS
+  COMPLETED
+}
+
+model Category {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name         String   @db.VarChar(100)
+  slug         String   @unique @db.VarChar(120)
+  description  String   @db.VarChar(1000)
+  displayOrder Int      @default(0) @map("display_order")
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  courses      Course[]
+
+  @@index([isActive, displayOrder, id])
+  @@map("categories")
+}
+
+model Course {
+  paymentOrders      PaymentOrder[]
+  id                 String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  categoryId         String            @map("category_id") @db.Uuid
+  title              String            @db.VarChar(200)
+  slug               String            @unique @db.VarChar(220)
+  shortDescription   String            @map("short_description") @db.VarChar(500)
+  fullDescription    String            @map("full_description") @db.Text
+  thumbnailReference String?           @map("thumbnail_reference") @db.VarChar(500)
+  instructorName     String            @map("instructor_name") @db.VarChar(100)
+  priceMinor         Int               @map("price_minor")
+  currency           String            @default("INR") @db.VarChar(3)
+  difficultyLevel    DifficultyLevel   @default(BEGINNER) @map("difficulty_level")
+  durationSeconds    Int               @map("duration_seconds")
+  publicationStatus  PublicationStatus @default(DRAFT) @map("publication_status")
+  createdAt          DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  category           Category          @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  lessons            Lesson[]
+  enrollments        Enrollment[]
+  liveSessions       LiveSession[]
+
+  @@index([publicationStatus, categoryId, difficultyLevel, title, id])
+  @@map("courses")
+}
+
+model Lesson {
+  id                String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  courseId          String            @map("course_id") @db.Uuid
+  title             String            @db.VarChar(200)
+  description       String            @db.Text
+  displayOrder      Int               @map("display_order")
+  durationSeconds   Int               @map("duration_seconds")
+  mediaReference    String?           @map("media_reference") @db.VarChar(500)
+  isPreview         Boolean           @default(false) @map("is_preview")
+  publicationStatus PublicationStatus @default(DRAFT) @map("publication_status")
+  createdAt         DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  course            Course            @relation(fields: [courseId], references: [id], onDelete: Restrict)
+  progress          LessonProgress[]
+
+  @@unique([courseId, displayOrder])
+  @@index([courseId, publicationStatus, displayOrder, id])
+  @@map("lessons")
+}
+
+model Enrollment {
+  id               String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId           String           @map("user_id") @db.Uuid
+  courseId         String           @map("course_id") @db.Uuid
+  enrollmentStatus EnrollmentStatus @default(ACTIVE) @map("enrollment_status")
+  accessSource     AccessSource     @map("access_source")
+  enrolledAt       DateTime         @default(now()) @map("enrolled_at") @db.Timestamptz(6)
+  updatedAt        DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  user             User             @relation(fields: [userId], references: [id], onDelete: Restrict)
+  course           Course           @relation(fields: [courseId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, courseId])
+  @@index([userId, enrollmentStatus, enrolledAt, id])
+  @@index([courseId])
+  @@map("enrollments")
+}
+
+model LessonProgress {
+  id                  String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId              String           @map("user_id") @db.Uuid
+  lessonId            String           @map("lesson_id") @db.Uuid
+  lastPositionSeconds Int              @default(0) @map("last_position_seconds")
+  completionStatus    CompletionStatus @default(IN_PROGRESS) @map("completion_status")
+  completedAt         DateTime?        @map("completed_at") @db.Timestamptz(6)
+  version             Int              @default(1)
+  updatedAt           DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  user                User             @relation(fields: [userId], references: [id], onDelete: Restrict)
+  lesson              Lesson           @relation(fields: [lessonId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, lessonId])
+  @@index([userId, updatedAt, id])
+  @@index([lessonId])
+  @@map("lesson_progress")
+}
+
+enum BookingType {
+  INDIVIDUAL_SESSION
+  GROUP_CONSULTATION
+}
+
+enum BookingStatus {
+  PENDING_PAYMENT
+  CONFIRMED
+  CANCELLED
+  COMPLETED
+  EXPIRED
+}
+
+enum BookingPaymentStatus {
+  NOT_REQUIRED
+  PENDING
+  PAID
+  REFUNDED
+  FAILED
+}
+
+enum LiveSessionAccessType {
+  FREE
+  ENROLLMENT_RESTRICTED
+  PAID
+}
+
+enum LiveSessionStatus {
+  SCHEDULED
+  LIVE
+  COMPLETED
+  CANCELLED
+}
+
+enum RegistrationStatus {
+  REGISTERED
+  CANCELLED
+}
+
+enum ReminderEntityType {
+  BOOKING
+  LIVE_SESSION
+}
+
+enum ReminderChannel {
+  IN_APP
+  PUSH
+  EMAIL
+  SMS
+  WHATSAPP
+}
+
+enum ReminderStatus {
+  PENDING
+  DISMISSED
+  CANCELLED
+  PROCESSED
+}
+
+model ConsultationService {
+  id              String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  title           String      @db.VarChar(200)
+  slug            String      @unique @db.VarChar(220)
+  description     String      @db.Text
+  durationMinutes Int         @map("duration_minutes")
+  priceMinor      Int         @map("price_minor")
+  currency        String      @default("INR") @db.VarChar(3)
+  isActive        Boolean     @default(true) @map("is_active")
+  bookingType     BookingType @default(INDIVIDUAL_SESSION) @map("booking_type")
+  createdAt       DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime    @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  bookings              Booking[]
+  availabilityRules     AvailabilityRule[]
+  availabilityOverrides AvailabilityOverride[]
+
+  @@index([isActive, id])
+  @@map("consultation_services")
+}
+
+model AvailabilityRule {
+  id                  String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  serviceId           String?  @map("service_id") @db.Uuid
+  dayOfWeek           Int      @map("day_of_week")
+  startTime           String   @map("start_time") @db.VarChar(5)
+  endTime             String   @map("end_time") @db.VarChar(5)
+  slotDurationMinutes Int      @default(60) @map("slot_duration_minutes")
+  isActive            Boolean  @default(true) @map("is_active")
+  timezone            String   @default("Asia/Kolkata") @db.VarChar(50)
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  service ConsultationService? @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+
+  @@index([serviceId, dayOfWeek, isActive])
+  @@map("availability_rules")
+}
+
+model AvailabilityOverride {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  serviceId     String?  @map("service_id") @db.Uuid
+  overrideDate  DateTime @map("override_date") @db.Date
+  isUnavailable Boolean  @default(true) @map("is_unavailable")
+  startTime     String?  @map("start_time") @db.VarChar(5)
+  endTime       String?  @map("end_time") @db.VarChar(5)
+  reason        String?  @db.VarChar(255)
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  service ConsultationService? @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+
+  @@index([serviceId, overrideDate])
+  @@map("availability_overrides")
+}
+
+model Booking {
+  paymentOrders         PaymentOrder[]
+  id                    String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId                String               @map("user_id") @db.Uuid
+  consultationServiceId String               @map("consultation_service_id") @db.Uuid
+  startAt               DateTime             @map("start_at") @db.Timestamptz(6)
+  endAt                 DateTime             @map("end_at") @db.Timestamptz(6)
+  status                BookingStatus        @default(CONFIRMED)
+  paymentStatus         BookingPaymentStatus @default(NOT_REQUIRED) @map("payment_status")
+  priceMinorSnapshot    Int                  @map("price_minor_snapshot")
+  currency              String               @default("INR") @db.VarChar(3)
+  expiresAt             DateTime?            @map("expires_at") @db.Timestamptz(6)
+  cancellationReason    String?              @map("cancellation_reason") @db.VarChar(500)
+  cancelledAt           DateTime?            @map("cancelled_at") @db.Timestamptz(6)
+  rescheduledFromId     String?              @map("rescheduled_from_id") @db.Uuid
+  clientNotes           String?              @map("client_notes") @db.VarChar(1000)
+  idempotencyKey        String?              @unique @map("idempotency_key") @db.VarChar(128)
+  createdAt             DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt             DateTime             @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user    User                @relation(fields: [userId], references: [id], onDelete: Restrict)
+  service ConsultationService @relation(fields: [consultationServiceId], references: [id], onDelete: Restrict)
+
+  @@index([userId, status, startAt])
+  @@index([consultationServiceId, status, startAt, endAt])
+  @@index([status, startAt, endAt])
+  @@map("bookings")
+}
+
+model LiveSession {
+  paymentOrders            PaymentOrder[]
+  id                       String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  title                    String                @db.VarChar(200)
+  slug                     String                @unique @db.VarChar(220)
+  description              String                @db.Text
+  instructorName           String                @map("instructor_name") @db.VarChar(100)
+  startAt                  DateTime              @map("start_at") @db.Timestamptz(6)
+  endAt                    DateTime              @map("end_at") @db.Timestamptz(6)
+  durationMinutes          Int                   @map("duration_minutes")
+  capacity                 Int                   @default(100)
+  accessType               LiveSessionAccessType @default(FREE) @map("access_type")
+  sessionStatus            LiveSessionStatus     @default(SCHEDULED) @map("session_status")
+  publicationStatus        PublicationStatus     @default(DRAFT) @map("publication_status")
+  mediaProvider            String?               @map("media_provider") @db.VarChar(100)
+  externalSessionReference String?               @map("external_session_reference") @db.VarChar(500)
+  courseId                 String?               @map("course_id") @db.Uuid
+  priceMinor               Int                   @default(0) @map("price_minor")
+  currency                 String                @default("INR") @db.VarChar(3)
+  createdAt                DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                DateTime              @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  course        Course?                   @relation(fields: [courseId], references: [id], onDelete: Restrict)
+  registrations LiveSessionRegistration[]
+
+  @@index([publicationStatus, sessionStatus, startAt])
+  @@index([courseId])
+  @@map("live_sessions")
+}
+
+model LiveSessionRegistration {
+  id              String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId          String             @map("user_id") @db.Uuid
+  sessionId       String             @map("session_id") @db.Uuid
+  status          RegistrationStatus @default(REGISTERED)
+  reminderEnabled Boolean            @default(true) @map("reminder_enabled")
+  registeredAt    DateTime           @default(now()) @map("registered_at") @db.Timestamptz(6)
+  cancelledAt     DateTime?          @map("cancelled_at") @db.Timestamptz(6)
+  createdAt       DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime           @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user    User        @relation(fields: [userId], references: [id], onDelete: Restrict)
+  session LiveSession @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, sessionId])
+  @@index([userId, status, registeredAt])
+  @@index([sessionId, status])
+  @@map("live_session_registrations")
+}
+
+model ReminderPreference {
+  id            String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId        String             @map("user_id") @db.Uuid
+  entityType    ReminderEntityType @map("entity_type")
+  entityId      String             @map("entity_id") @db.Uuid
+  minutesBefore Int                @default(60) @map("minutes_before")
+  channel       ReminderChannel    @default(IN_APP)
+  isEnabled     Boolean            @default(true) @map("is_enabled")
+  scheduledFor  DateTime           @map("scheduled_for") @db.Timestamptz(6)
+  status        ReminderStatus     @default(PENDING)
+  createdAt     DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime           @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, entityType, entityId])
+  @@index([status, scheduledFor])
+  @@map("reminder_preferences")
+}
+
+enum PaymentPurpose {
+  COURSE
+  BOOKING
+  LIVE_SESSION
+}
+
+enum GatewayStatus {
+  PENDING
+  FAILED
+  CAPTURED
+  RECONCILIATION_REQUIRED
+}
+
+model PaymentOrder {
+  id              String               @id @default(uuid()) @db.Uuid
+  userId          String               @db.Uuid
+  user            User                 @relation(fields: [userId], references: [id], onDelete: Restrict)
+  purpose         PaymentPurpose
+  bookingId       String?              @db.Uuid
+  booking         Booking?             @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+  courseId        String?              @db.Uuid
+  course          Course?              @relation(fields: [courseId], references: [id], onDelete: Restrict)
+  liveSessionId   String?              @db.Uuid
+  liveSession     LiveSession?         @relation(fields: [liveSessionId], references: [id], onDelete: Restrict)
+  provider        String
+  providerOrderId String?
+  amountMinor     Int
+  currency        String               @db.VarChar(3)
+  status          GatewayStatus        @default(PENDING)
+  idempotencyKey  String               @db.VarChar(128)
+  verifiedAt      DateTime?
+  fulfilledAt     DateTime?
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+  transactions    PaymentTransaction[]
+
+  @@unique([userId, idempotencyKey])
+  @@unique([provider, providerOrderId])
+  @@index([userId, createdAt])
+}
+
+model PaymentTransaction {
+  id                String          @id @default(uuid()) @db.Uuid
+  orderId           String          @db.Uuid
+  order             PaymentOrder    @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  provider          String
+  providerPaymentId String
+  amountMinor       Int
+  currency          String          @db.VarChar(3)
+  status            GatewayStatus
+  verifiedAt        DateTime?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+  refunds           PaymentRefund[]
+
+  @@unique([provider, providerPaymentId])
+  @@index([orderId])
+}
+
+model PaymentRefund {
+  id               String             @id @default(uuid()) @db.Uuid
+  transactionId    String             @db.Uuid
+  transaction      PaymentTransaction @relation(fields: [transactionId], references: [id], onDelete: Restrict)
+  amountMinor      Int
+  reason           String
+  status           String
+  idempotencyKey   String
+  providerRefundId String?            @unique
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+
+  @@unique([transactionId, idempotencyKey])
+}
+
+model PaymentWebhookEvent {
+  id          String    @id @default(uuid()) @db.Uuid
+  provider    String
+  eventId     String
+  payloadHash String
+  eventType   String
+  receivedAt  DateTime  @default(now())
+  processedAt DateTime?
+
+  @@unique([provider, eventId])
+  @@unique([provider, payloadHash])
+}

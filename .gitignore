@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.test-dist/
+src/generated/
+.env
+.env.*
+!.env.example
+*.log
+coverage/
+*.pem
+*.key
+*.pfx
+.local/
+
+# Local backups and audit files
+*.zip
+audit.json
