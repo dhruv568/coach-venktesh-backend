@@ -27,6 +27,7 @@ interface MockSessionRecord {
   tokenHash: string;
   expiresAt: Date;
   revokedAt: Date | null;
+  revokedReason: 'LOGOUT' | 'REPLACED' | 'REVOKED' | null;
   createdAt: Date;
   updatedAt: Date;
   user: User & { profile: UserProfile | null };
@@ -148,8 +149,11 @@ test('OtpService enforces resend cooldown', async () => {
   );
 });
 
-test('SessionService creates, validates, and revokes hashed sessions', async () => {
-  let storedSession: MockSessionRecord | null = null;
+test('SessionService creates, validates, replaces, and revokes hashed sessions inside a transaction', async () => {
+  const storedSessions: MockSessionRecord[] = [];
+  const executedLocks: string[] = [];
+  let transactionDepth = 0;
+  let seq = 0;
   const testUser: User & { profile: UserProfile } = {
     id: 'user-uuid',
     phone: '+919876543210',
@@ -171,60 +175,125 @@ test('SessionService creates, validates, and revokes hashed sessions', async () 
   };
 
   const mockDb = {
+    $transaction: async (work: (tx: object) => Promise<unknown>) => {
+      transactionDepth++;
+      try {
+        return await work(mockDb);
+      } finally {
+        transactionDepth--;
+      }
+    },
+    $executeRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      executedLocks.push(`${strings.join('?')}:${values.join(',')}`);
+      return 0;
+    },
     session: {
       create: async ({ data }: { data: { userId: string; tokenHash: string; expiresAt: Date } }) => {
-        storedSession = {
-          id: 'session-uuid',
+        assert.equal(transactionDepth, 1, 'createSession must create inside a transaction');
+        const record: MockSessionRecord = {
+          id: `session-uuid-${++seq}`,
           userId: data.userId,
           tokenHash: data.tokenHash,
           expiresAt: data.expiresAt,
           revokedAt: null,
+          revokedReason: null,
           createdAt: new Date(),
           updatedAt: new Date(),
           user: testUser,
         };
-        return storedSession as unknown as Session;
+        storedSessions.push(record);
+        return record as unknown as Session;
       },
       findUnique: async ({ where }: { where: { tokenHash: string } }) => {
-        if (storedSession && storedSession.tokenHash === where.tokenHash) {
-          return storedSession as unknown as Session;
-        }
-        return null;
+        return (storedSessions.find((s) => s.tokenHash === where.tokenHash) ?? null) as unknown as Session;
       },
       findFirst: async ({ where }: { where: { id: string; userId: string; revokedAt: null } }) => {
-        if (storedSession && storedSession.id === where.id && storedSession.userId === where.userId) {
-          return storedSession as unknown as Session;
-        }
-        return null;
+        return (
+          storedSessions.find((s) => s.id === where.id && s.userId === where.userId && s.revokedAt === null) ?? null
+        ) as unknown as Session;
       },
-      update: async ({ data }: { data: Partial<MockSessionRecord> }) => {
-        if (storedSession) {
-          Object.assign(storedSession, data);
+      update: async ({
+        where,
+        data,
+      }: {
+        where: { id: string };
+        data: Partial<MockSessionRecord>;
+      }) => {
+        const target = storedSessions.find((s) => s.id === where.id) ?? null;
+        if (target) {
+          Object.assign(target, data);
         }
-        return storedSession as unknown as Session;
+        return target as unknown as Session;
       },
-      findMany: async () => [storedSession as unknown as Session],
+      updateMany: async ({
+        where,
+        data,
+      }: {
+        where: { userId: string; revokedAt: null };
+        data: Partial<MockSessionRecord>;
+      }) => {
+        assert.equal(transactionDepth, 1, 'revokeAllUserSessions in createSession must run inside the same transaction');
+        let count = 0;
+        for (const s of storedSessions) {
+          if (s.userId === where.userId && s.revokedAt === null) {
+            Object.assign(s, data);
+            count++;
+          }
+        }
+        return { count };
+      },
+      findMany: async ({ where }: { where: { userId: string; revokedAt: null; expiresAt: { gt: Date } } }) =>
+        storedSessions.filter(
+          (s) => s.userId === where.userId && s.revokedAt === null && s.expiresAt > where.expiresAt.gt,
+        ) as unknown as Session[],
     },
   } as unknown as PrismaService;
 
   const sessionService = new SessionService(mockDb);
-  const created = await sessionService.createSession('user-uuid');
+  const first = await sessionService.createSession('user-uuid');
 
-  assert.equal(created.token.length, 64); // 32 bytes hex = 64 hex chars
-  assert.equal((storedSession as MockSessionRecord | null)?.userId, 'user-uuid');
+  assert.equal(first.token.length, 64); // 32 bytes hex = 64 hex chars
+  assert.equal(storedSessions.length, 1);
+  assert.equal(storedSessions[0]?.userId, 'user-uuid');
+  assert.ok(executedLocks.some((entry) => entry.includes('session-create:user-uuid')));
 
-  // Token validates successfully
-  const validated = await sessionService.validateSession(created.token);
+  // First token validates successfully
+  const validated = await sessionService.validateSession(first.token);
   assert.ok(validated);
   assert.equal(validated!.user.id, 'user-uuid');
   assert.equal(validated!.user.profile?.name, 'Seeker');
 
-  // Revocation by token
-  const revoked = await sessionService.revokeSessionByToken(created.token);
-  assert.equal(revoked, true);
-  assert.ok((storedSession as MockSessionRecord | null)?.revokedAt);
+  // Creating a second session revokes the first with REPLACED
+  const second = await sessionService.createSession('user-uuid');
+  assert.equal(storedSessions[0]?.revokedReason, 'REPLACED');
+  assert.ok(storedSessions[0]?.revokedAt);
+  assert.equal(storedSessions[1]?.revokedAt, null);
 
-  // Subsequent validation fails
-  const afterRevoke = await sessionService.validateSession(created.token);
-  assert.equal(afterRevoke, null);
+  assert.equal(await sessionService.validateSession(first.token), null);
+  const firstStatus = await sessionService.validateSessionStatus(first.token);
+  assert.deepEqual(firstStatus, { valid: false, reason: 'SESSION_REPLACED' });
+
+  // Second token remains valid
+  const secondStatus = await sessionService.validateSessionStatus(second.token);
+  assert.equal(secondStatus.valid, true);
+
+  // Revocation by token (logout) marks SESSION_LOGGED_OUT
+  const revoked = await sessionService.revokeSessionByToken(second.token);
+  assert.equal(revoked, true);
+  assert.equal(storedSessions[1]?.revokedReason, 'LOGOUT');
+
+  assert.equal(await sessionService.validateSession(second.token), null);
+  assert.deepEqual(await sessionService.validateSessionStatus(second.token), {
+    valid: false,
+    reason: 'SESSION_LOGGED_OUT',
+  });
+
+  // Expired token marks SESSION_EXPIRED
+  const third = await sessionService.createSession('user-uuid');
+  storedSessions[2]!.expiresAt = new Date(Date.now() - 1000);
+  assert.equal(await sessionService.validateSession(third.token), null);
+  assert.deepEqual(await sessionService.validateSessionStatus(third.token), {
+    valid: false,
+    reason: 'SESSION_EXPIRED',
+  });
 });

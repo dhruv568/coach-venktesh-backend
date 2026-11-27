@@ -8,6 +8,14 @@ import { allowedOrigins } from '../config/environment.js';
 
 export type RequestLog = (entry: Record<string, string | number>) => void;
 
+const SAFE_AUTH_ERROR_CODES = new Set([
+  'SESSION_REPLACED',
+  'SESSION_EXPIRED',
+  'SESSION_LOGGED_OUT',
+  'SESSION_REVOKED',
+  'UNAUTHORIZED',
+]);
+
 @Catch()
 export class SafeExceptionFilter implements ExceptionFilter {
   catch(exception: unknown, host: ArgumentsHost): void {
@@ -15,9 +23,28 @@ export class SafeExceptionFilter implements ExceptionFilter {
     const status = exception instanceof HttpException ? exception.getStatus() :
       (typeof exception === 'object' && exception !== null && 'type' in exception && exception.type === 'entity.parse.failed' ? 400 : typeof exception === 'object' && exception !== null && 'type' in exception && exception.type === 'entity.too.large' ? 413 : 500);
     const messages: Record<number, string> = { 400: 'Invalid request', 401: 'Unauthorized', 403: 'Request not allowed', 404: 'Resource not found', 409: 'Progress conflict; reload and retry', 413: 'Request too large' };
+    const responseBody = exception instanceof HttpException ? exception.getResponse() : null;
+    const rawCode =
+      typeof responseBody === 'object' &&
+      responseBody !== null &&
+      'code' in responseBody &&
+      typeof responseBody.code === 'string'
+        ? responseBody.code
+        : undefined;
+    const code = rawCode && SAFE_AUTH_ERROR_CODES.has(rawCode) ? rawCode : undefined;
+    const message =
+      code &&
+      typeof responseBody === 'object' &&
+      responseBody !== null &&
+      'message' in responseBody &&
+      typeof responseBody.message === 'string'
+        ? responseBody.message
+        : undefined;
     response.status(status).json({
       statusCode: status,
       error: status >= 500 ? 'Internal server error' : (messages[status] ?? 'Request failed'),
+      ...(code ? { code } : {}),
+      ...(message ? { message } : {}),
       requestId: response.locals['requestId'] as string | undefined,
     });
   }

@@ -27,9 +27,35 @@ export class AuthGuard implements CanActivate {
     }
 
     const token = parts[1]!;
-    const validated = await this.sessionService.validateSession(token);
-    if (!validated) {
-      throw new UnauthorizedException('Session is invalid, expired, or revoked');
+    const validated = await this.sessionService.validateSessionStatus(token);
+    if (!validated.valid) {
+      switch (validated.reason) {
+        case 'SESSION_REPLACED':
+          throw new UnauthorizedException({
+            code: 'SESSION_REPLACED',
+            message: 'Your account has been signed in on another device.',
+          });
+        case 'SESSION_LOGGED_OUT':
+          throw new UnauthorizedException({
+            code: 'SESSION_LOGGED_OUT',
+            message: 'Your session has been logged out.',
+          });
+        case 'SESSION_EXPIRED':
+          throw new UnauthorizedException({
+            code: 'SESSION_EXPIRED',
+            message: 'Your session has expired.',
+          });
+        case 'SESSION_REVOKED':
+          throw new UnauthorizedException({
+            code: 'SESSION_REVOKED',
+            message: 'Your session has been revoked.',
+          });
+        default:
+          throw new UnauthorizedException({
+            code: 'UNAUTHORIZED',
+            message: 'Session is invalid, expired, or revoked',
+          });
+      }
     }
 
     request.user = validated.user;

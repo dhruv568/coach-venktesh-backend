@@ -41,6 +41,7 @@ interface MockSessionData {
   tokenHash: string;
   expiresAt: Date;
   revokedAt: Date | null;
+  revokedReason: 'LOGOUT' | 'REPLACED' | 'REVOKED' | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -169,6 +170,7 @@ before(async () => {
           tokenHash: data.tokenHash,
           expiresAt: data.expiresAt,
           revokedAt: null,
+          revokedReason: null,
           createdAt: new Date(),
           updatedAt: new Date(),
         };
@@ -210,6 +212,22 @@ before(async () => {
           return s as unknown as Session;
         }
         return null;
+      },
+      updateMany: async ({
+        where,
+        data,
+      }: {
+        where: { userId: string; revokedAt: null };
+        data: Partial<MockSessionData>;
+      }) => {
+        let count = 0;
+        for (const s of mockSessions.values()) {
+          if (s.userId === where.userId && s.revokedAt === null) {
+            Object.assign(s, data);
+            count++;
+          }
+        }
+        return { count };
       },
     },
     otpChallenge: {
@@ -393,9 +411,96 @@ test('auth OTP verification, session generation, and protected profile lifecycle
     .set('Authorization', `Bearer ${token}`)
     .expect(200);
 
-  // Subsequent profile request returns 401 Unauthorized
-  await request(server)
+  // Subsequent profile request returns 401 Unauthorized with SESSION_LOGGED_OUT (not SESSION_REPLACED)
+  const afterLogoutRes = await request(server)
     .get('/api/v1/profile')
     .set('Authorization', `Bearer ${token}`)
     .expect(401);
+  assert.equal(afterLogoutRes.body.code, 'SESSION_LOGGED_OUT');
+});
+
+test('single-device login revokes previous device with SESSION_REPLACED and preserves session on failed OTP', async () => {
+  const phone = '+919888777666';
+
+  // Device A signs in
+  const reqA = await request(server)
+    .post('/api/v1/auth/request-otp')
+    .send({ phone, name: 'Single Device User' })
+    .expect(200);
+  const verifyA = await request(server)
+    .post('/api/v1/auth/verify-otp')
+    .send({ challengeId: reqA.body.challengeId, code: reqA.body.devOtp })
+    .expect(200);
+  const tokenA = verifyA.body.token as string;
+
+  await request(server)
+    .get('/api/v1/auth/session')
+    .set('Authorization', `Bearer ${tokenA}`)
+    .expect(200);
+
+  // Clear resend cooldown in mock storage so Device B can request an OTP immediately
+  for (const c of mockChallenges.values()) {
+    if (c.phone === phone) {
+      c.resendAt = new Date(0);
+    }
+  }
+
+  // Device B requests OTP and enters a wrong code first -> Device A must stay authenticated
+  const reqB = await request(server)
+    .post('/api/v1/auth/request-otp')
+    .send({ phone })
+    .expect(200);
+
+  await request(server)
+    .post('/api/v1/auth/verify-otp')
+    .send({ challengeId: reqB.body.challengeId, code: '000000' })
+    .expect(401);
+
+  await request(server)
+    .get('/api/v1/auth/session')
+    .set('Authorization', `Bearer ${tokenA}`)
+    .expect(200);
+
+  // Device B submits correct OTP -> Device B succeeds, Device A gets SESSION_REPLACED
+  const verifyB = await request(server)
+    .post('/api/v1/auth/verify-otp')
+    .send({ challengeId: reqB.body.challengeId, code: reqB.body.devOtp })
+    .expect(200);
+  const tokenB = verifyB.body.token as string;
+  assert.notEqual(tokenA, tokenB);
+
+  const rejectedSession = await request(server)
+    .get('/api/v1/auth/session')
+    .set('Authorization', `Bearer ${tokenA}`)
+    .expect(401);
+  assert.equal(rejectedSession.body.code, 'SESSION_REPLACED');
+
+  const rejectedProfile = await request(server)
+    .get('/api/v1/profile')
+    .set('Authorization', `Bearer ${tokenA}`)
+    .expect(401);
+  assert.equal(rejectedProfile.body.code, 'SESSION_REPLACED');
+
+  // Device B stays authenticated and sees only 1 active session
+  await request(server)
+    .get('/api/v1/auth/session')
+    .set('Authorization', `Bearer ${tokenB}`)
+    .expect(200);
+  const sessionsRes = await request(server)
+    .get('/api/v1/auth/sessions')
+    .set('Authorization', `Bearer ${tokenB}`)
+    .expect(200);
+  assert.equal(sessionsRes.body.sessions.length, 1);
+
+  // Expired session returns SESSION_EXPIRED rather than SESSION_REPLACED
+  for (const s of mockSessions.values()) {
+    if (s.revokedAt === null) {
+      s.expiresAt = new Date(Date.now() - 1000);
+    }
+  }
+  const expiredRes = await request(server)
+    .get('/api/v1/auth/session')
+    .set('Authorization', `Bearer ${tokenB}`)
+    .expect(401);
+  assert.equal(expiredRes.body.code, 'SESSION_EXPIRED');
 });

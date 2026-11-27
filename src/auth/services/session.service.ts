@@ -1,17 +1,31 @@
 import { randomBytes, createHash } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
-import type { Session, User, UserProfile } from '../../generated/prisma/client.js';
+import type { Prisma, Session, SessionRevocationReason, User, UserProfile } from '../../generated/prisma/client.js';
 
 export interface ValidatedUserSession {
   user: User & { profile: UserProfile | null };
   session: Session;
 }
 
+export type SessionValidationFailureReason =
+  | 'INVALID_TOKEN'
+  | 'SESSION_REPLACED'
+  | 'SESSION_LOGGED_OUT'
+  | 'SESSION_REVOKED'
+  | 'SESSION_EXPIRED'
+  | 'USER_INACTIVE';
+
+export type SessionValidationResult =
+  | ({ valid: true } & ValidatedUserSession)
+  | { valid: false; reason: SessionValidationFailureReason };
+
 export interface CreatedSession {
   token: string;
   session: Session;
 }
+
+type SessionDatabaseClient = PrismaService | Prisma.TransactionClient;
 
 @Injectable()
 export class SessionService {
@@ -21,26 +35,36 @@ export class SessionService {
     return createHash('sha256').update(rawToken).digest('hex');
   }
 
+  /**
+   * Creates a single active session for the user inside a PostgreSQL transaction
+   * guarded by a per-user advisory lock, revoking any previous active sessions first.
+   */
   async createSession(userId: string, durationDays = 30): Promise<CreatedSession> {
     const rawToken = randomBytes(32).toString('hex');
     const tokenHash = this.hashToken(rawToken);
     const expiresAt = new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000);
 
-    const session = await this.database.session.create({
-      data: {
-        userId,
-        tokenHash,
-        expiresAt,
-      },
-    });
+    const session = await this.database.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`session-create:${userId}`}, 0))`;
+      await this.revokeAllUserSessions(userId, 'REPLACED', tx);
+
+      return tx.session.create({
+        data: {
+          userId,
+          tokenHash,
+          expiresAt,
+        },
+      });
+    }, { timeout: 10000 });
 
     return { token: rawToken, session };
   }
 
-  async validateSession(rawToken: string): Promise<ValidatedUserSession | null> {
+  async validateSessionStatus(rawToken: string): Promise<SessionValidationResult> {
     if (!rawToken || typeof rawToken !== 'string') {
-      return null;
+      return { valid: false, reason: 'INVALID_TOKEN' };
     }
+
     const tokenHash = this.hashToken(rawToken);
     const session = await this.database.session.findUnique({
       where: { tokenHash },
@@ -51,19 +75,37 @@ export class SessionService {
       },
     });
 
-    if (!session || session.revokedAt) {
-      return null;
+    if (!session) {
+      return { valid: false, reason: 'INVALID_TOKEN' };
+    }
+
+    if (session.revokedAt) {
+      if (session.revokedReason === 'REPLACED') {
+        return { valid: false, reason: 'SESSION_REPLACED' };
+      }
+      if (session.revokedReason === 'LOGOUT') {
+        return { valid: false, reason: 'SESSION_LOGGED_OUT' };
+      }
+      return { valid: false, reason: 'SESSION_REVOKED' };
     }
 
     if (new Date() > session.expiresAt) {
-      return null;
+      return { valid: false, reason: 'SESSION_EXPIRED' };
     }
 
     if (session.user.status !== 'ACTIVE') {
-      return null;
+      return { valid: false, reason: 'USER_INACTIVE' };
     }
 
-    return { user: session.user, session };
+    return { valid: true, user: session.user, session };
+  }
+
+  async validateSession(rawToken: string): Promise<ValidatedUserSession | null> {
+    const result = await this.validateSessionStatus(rawToken);
+    if (!result.valid) {
+      return null;
+    }
+    return { user: result.user, session: result.session };
   }
 
   async revokeSession(sessionId: string, userId: string): Promise<boolean> {
@@ -74,7 +116,7 @@ export class SessionService {
 
     await this.database.session.update({
       where: { id: sessionId },
-      data: { revokedAt: new Date() },
+      data: { revokedAt: new Date(), revokedReason: 'REVOKED' },
     });
     return true;
   }
@@ -88,7 +130,7 @@ export class SessionService {
 
     await this.database.session.update({
       where: { id: session.id },
-      data: { revokedAt: new Date() },
+      data: { revokedAt: new Date(), revokedReason: 'LOGOUT' },
     });
     return true;
   }
@@ -110,10 +152,14 @@ export class SessionService {
     return sessions;
   }
 
-  async revokeAllUserSessions(userId: string): Promise<number> {
-    const result = await this.database.session.updateMany({
+  async revokeAllUserSessions(
+    userId: string,
+    reason: SessionRevocationReason = 'REVOKED',
+    db: SessionDatabaseClient = this.database,
+  ): Promise<number> {
+    const result = await db.session.updateMany({
       where: { userId, revokedAt: null },
-      data: { revokedAt: new Date() },
+      data: { revokedAt: new Date(), revokedReason: reason },
     });
     return result.count;
   }

@@ -67,14 +67,21 @@ model UserProfile {
   @@map("user_profiles")
 }
 
+enum SessionRevocationReason {
+  LOGOUT
+  REPLACED
+  REVOKED
+}
+
 model Session {
-  id        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  userId    String    @map("user_id") @db.Uuid
-  tokenHash String    @unique @map("token_hash") @db.VarChar(64)
-  expiresAt DateTime  @map("expires_at") @db.Timestamptz(6)
-  revokedAt DateTime? @map("revoked_at") @db.Timestamptz(6)
-  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  id            String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId        String                   @map("user_id") @db.Uuid
+  tokenHash     String                   @unique @map("token_hash") @db.VarChar(64)
+  expiresAt     DateTime                 @map("expires_at") @db.Timestamptz(6)
+  revokedAt     DateTime?                @map("revoked_at") @db.Timestamptz(6)
+  revokedReason SessionRevocationReason? @map("revoked_reason")
+  createdAt     DateTime                 @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime                 @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 

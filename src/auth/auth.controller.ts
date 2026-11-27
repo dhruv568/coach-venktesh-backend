@@ -1,8 +1,8 @@
-import { Controller, Post, Body, Get, Delete, Param, UseGuards, HttpCode, HttpStatus } from '@nestjs/common';
+import { Controller, Post, Body, Get, Delete, Param, Req, UseGuards, HttpCode, HttpStatus } from '@nestjs/common';
 import { AuthService } from './services/auth.service.js';
 import { RequestOtpDto } from './dto/request-otp.dto.js';
 import { VerifyOtpDto } from './dto/verify-otp.dto.js';
-import { AuthGuard } from './guards/auth.guard.js';
+import { AuthGuard, type AuthenticatedRequest } from './guards/auth.guard.js';
 import { CurrentUser, CurrentToken } from './decorators/current-user.decorator.js';
 import type { User, UserProfile } from '../generated/prisma/client.js';
 
@@ -20,6 +20,16 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   async verifyOtp(@Body() dto: VerifyOtpDto) {
     return this.authService.verifyOtp(dto);
+  }
+
+  @Get('session')
+  @UseGuards(AuthGuard)
+  async validateCurrentSession(@Req() request: AuthenticatedRequest) {
+    return {
+      valid: true,
+      sessionId: request.session.id,
+      expiresAt: request.session.expiresAt,
+    };
   }
 
   @Post('logout')
