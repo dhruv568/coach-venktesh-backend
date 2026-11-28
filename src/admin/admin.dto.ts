@@ -235,12 +235,30 @@ export class AdminUpdateConsultationDto {
   @IsOptional() @IsBoolean() isActive?: boolean;
 }
 
+export class AdminLiveSessionsQueryDto extends AdminPageQueryDto {
+  @IsOptional()
+  @IsIn(['upcoming', 'completed', 'cancelled', 'all'])
+  filter?: 'upcoming' | 'completed' | 'cancelled' | 'all';
+
+  @IsOptional()
+  @IsEnum(LiveSessionStatus)
+  sessionStatus?: LiveSessionStatus;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  @Transform(({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value))
+  search?: string;
+}
+
 export class AdminCreateLiveSessionDto {
   @IsString() @MinLength(2) @MaxLength(200) title!: string;
-  @IsString() @MinLength(2) @MaxLength(220) @Matches(/^[a-z0-9-]+$/) slug!: string;
+  @IsOptional() @IsString() @MinLength(2) @MaxLength(220) @Matches(/^[a-z0-9-]+$/) slug?: string;
   @IsString() @MinLength(2) @MaxLength(10000) description!: string;
-  @IsString() @MinLength(2) @MaxLength(100) instructorName!: string;
+  @IsOptional() @IsString() @MaxLength(500) thumbnailReference?: string | null;
+  @IsOptional() @IsString() @MinLength(2) @MaxLength(100) instructorName?: string;
   @IsString() startAt!: string;
+  @IsOptional() @IsString() @MaxLength(64) timezone?: string;
   @IsInt() @Min(5) @Max(480) durationMinutes!: number;
   @IsInt() @Min(1) @Max(100000) capacity!: number;
   @IsEnum(LiveSessionAccessType) accessType!: LiveSessionAccessType;
@@ -248,19 +266,65 @@ export class AdminCreateLiveSessionDto {
   @IsOptional() @IsInt() @Min(0) @Max(100000000) priceMinor?: number;
   @IsOptional() @IsEnum(PublicationStatus) publicationStatus?: PublicationStatus;
   @IsOptional() @IsIn(['zoom', 'custom']) mediaProvider?: 'zoom' | 'custom' | null;
+  @IsOptional() @IsBoolean() createZoomMeeting?: boolean;
+  @IsOptional() @IsArray() @ArrayMaxSize(500) @IsUUID('4', { each: true }) eligibleUserIds?: string[];
 }
 
 export class AdminUpdateLiveSessionDto {
   @IsOptional() @IsString() @MinLength(2) @MaxLength(200) title?: string;
   @IsOptional() @IsString() @MinLength(2) @MaxLength(10000) description?: string;
+  @IsOptional() @IsString() @MaxLength(500) thumbnailReference?: string | null;
   @IsOptional() @IsString() @MinLength(2) @MaxLength(100) instructorName?: string;
   @IsOptional() @IsString() startAt?: string;
+  @IsOptional() @IsString() @MaxLength(64) timezone?: string;
   @IsOptional() @IsInt() @Min(5) @Max(480) durationMinutes?: number;
   @IsOptional() @IsInt() @Min(1) @Max(100000) capacity?: number;
   @IsOptional() @IsEnum(LiveSessionAccessType) accessType?: LiveSessionAccessType;
+  @IsOptional() @IsUUID() courseId?: string | null;
   @IsOptional() @IsEnum(LiveSessionStatus) sessionStatus?: LiveSessionStatus;
   @IsOptional() @IsEnum(PublicationStatus) publicationStatus?: PublicationStatus;
   @IsOptional() @IsInt() @Min(0) @Max(100000000) priceMinor?: number;
+  @IsOptional() @IsArray() @ArrayMaxSize(500) @IsUUID('4', { each: true }) eligibleUserIds?: string[];
+}
+
+export class AdminCancelLiveSessionDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  reason?: string;
+}
+
+export class AdminConfigureParticipantsDto {
+  @IsOptional()
+  @IsEnum(LiveSessionAccessType)
+  accessType?: LiveSessionAccessType;
+
+  @IsOptional()
+  @IsUUID()
+  courseId?: string | null;
+
+  @IsArray()
+  @ArrayMaxSize(500)
+  @IsUUID('4', { each: true })
+  userIds!: string[];
+}
+
+export class AdminZoomMeetingsQueryDto {
+  @IsOptional()
+  @IsIn(['scheduled', 'live', 'upcoming', 'upcoming_meetings', 'previous_meetings'])
+  type?: 'scheduled' | 'live' | 'upcoming' | 'upcoming_meetings' | 'previous_meetings';
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  pageSize?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  nextPageToken?: string;
 }
 
 export class AdminPaymentsQueryDto extends AdminPageQueryDto {

@@ -27,23 +27,27 @@ export class LiveController {
     private readonly sessionService: SessionService,
   ) {}
 
-  @Get()
-  async listSessions(@Query() query: QueryLiveSessionsDto) {
-    return this.liveService.listPublishedSessions(query);
-  }
-
-  @Get(':sessionId')
-  async getSession(@Param('sessionId') sessionId: string, @Req() req: Request) {
-    // Optionally resolve user if Authorization header is provided
-    let userId: string | undefined = undefined;
+  private async resolveOptionalUserId(req: Request): Promise<string | undefined> {
     const authHeader = req.headers.authorization;
     if (authHeader && typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
       const token = authHeader.slice(7);
       const validated = await this.sessionService.validateSession(token);
       if (validated) {
-        userId = validated.user.id;
+        return validated.user.id;
       }
     }
+    return undefined;
+  }
+
+  @Get()
+  async listSessions(@Query() query: QueryLiveSessionsDto, @Req() req: Request) {
+    const userId = await this.resolveOptionalUserId(req);
+    return this.liveService.listPublishedSessions(query, userId);
+  }
+
+  @Get(':sessionId')
+  async getSession(@Param('sessionId') sessionId: string, @Req() req: Request) {
+    const userId = await this.resolveOptionalUserId(req);
     return this.liveService.getPublishedSessionById(sessionId, userId);
   }
 
@@ -64,5 +68,14 @@ export class LiveController {
     @Param('sessionId') sessionId: string,
   ) {
     return this.liveService.cancelRegistration(user.id, sessionId);
+  }
+
+  @Post(':sessionId/join')
+  @UseGuards(AuthGuard)
+  async joinSession(
+    @CurrentUser() user: User & { profile: UserProfile | null },
+    @Param('sessionId') sessionId: string,
+  ) {
+    return this.liveService.joinSession(user.id, sessionId);
   }
 }

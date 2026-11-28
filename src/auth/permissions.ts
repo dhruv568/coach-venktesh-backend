@@ -14,6 +14,7 @@ export const ADMIN_PERMISSIONS = [
   'bookings:write',
   'live_sessions:read',
   'live_sessions:write',
+  'live_sessions:host_start',
   'payments:read',
   'diagnostics:read',
   'troubleshooting:repair',

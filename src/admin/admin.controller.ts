@@ -24,15 +24,19 @@ import {
   AdminAuditLogsQueryDto,
   AdminAuthFailuresQueryDto,
   AdminBookingsQueryDto,
+  AdminCancelLiveSessionDto,
+  AdminConfigureParticipantsDto,
   AdminCoursesQueryDto,
   AdminCreateConsultationDto,
   AdminCreateLiveSessionDto,
+  AdminLiveSessionsQueryDto,
   AdminPageQueryDto,
   AdminPaymentsQueryDto,
   AdminUpdateBookingStatusDto,
   AdminUpdateConsultationDto,
   AdminUpdateLiveSessionDto,
   AdminUsersQueryDto,
+  AdminZoomMeetingsQueryDto,
   ArchiveLessonVideoDto,
   CreateCategoryDto,
   CreateCourseDto,
@@ -406,10 +410,36 @@ export class AdminController {
     return this.operations.updateBookingStatus(actor, bookingId, dto, this.requestId(req));
   }
 
+  @Post('bookings/:bookingId/zoom/create')
+  @RequirePermissions('bookings:write')
+  createBookingZoomMeeting(
+    @CurrentUser() actor: User,
+    @Param('bookingId', ParseUUIDPipe) bookingId: string,
+    @Req() req: Request,
+  ) {
+    return this.operations.createZoomMeetingForBooking(actor, bookingId, this.requestId(req));
+  }
+
+  @Post('bookings/:bookingId/start')
+  @RequirePermissions('live_sessions:host_start')
+  startBookingMeeting(
+    @CurrentUser() actor: User,
+    @Param('bookingId', ParseUUIDPipe) bookingId: string,
+    @Req() req: Request,
+  ) {
+    return this.operations.startBookingMeetingAsHost(actor, bookingId, this.requestId(req));
+  }
+
   @Get('live-sessions')
   @RequirePermissions('live_sessions:read')
-  listLiveSessions(@Query() query: AdminPageQueryDto) {
+  listLiveSessions(@Query() query: AdminLiveSessionsQueryDto) {
     return this.operations.listLiveSessions(query);
+  }
+
+  @Get('live-sessions/:sessionId')
+  @RequirePermissions('live_sessions:read')
+  getLiveSessionDetail(@Param('sessionId', ParseUUIDPipe) sessionId: string) {
+    return this.operations.getLiveSessionDetail(sessionId);
   }
 
   @Post('live-sessions')
@@ -431,6 +461,69 @@ export class AdminController {
     @Req() req: Request,
   ) {
     return this.operations.updateLiveSession(actor, sessionId, dto, this.requestId(req));
+  }
+
+  @Post('live-sessions/:sessionId/cancel')
+  @RequirePermissions('live_sessions:write')
+  cancelLiveSession(
+    @CurrentUser() actor: User,
+    @Param('sessionId', ParseUUIDPipe) sessionId: string,
+    @Body() dto: AdminCancelLiveSessionDto,
+    @Req() req: Request,
+  ) {
+    return this.operations.cancelLiveSession(actor, sessionId, dto, this.requestId(req));
+  }
+
+  @Post('live-sessions/:sessionId/zoom/create')
+  @RequirePermissions('live_sessions:write')
+  createLiveSessionZoomMeeting(
+    @CurrentUser() actor: User,
+    @Param('sessionId', ParseUUIDPipe) sessionId: string,
+    @Req() req: Request,
+  ) {
+    return this.operations.createZoomMeetingForSession(actor, sessionId, this.requestId(req));
+  }
+
+  @Post('live-sessions/:sessionId/zoom/sync')
+  @RequirePermissions('live_sessions:write')
+  syncLiveSessionZoomMeeting(
+    @CurrentUser() actor: User,
+    @Param('sessionId', ParseUUIDPipe) sessionId: string,
+    @Req() req: Request,
+  ) {
+    return this.operations.syncZoomMeetingForSession(actor, sessionId, this.requestId(req));
+  }
+
+  @Post('live-sessions/:sessionId/start')
+  @RequirePermissions('live_sessions:host_start')
+  startLiveSessionAsHost(
+    @CurrentUser() actor: User,
+    @Param('sessionId', ParseUUIDPipe) sessionId: string,
+    @Req() req: Request,
+  ) {
+    return this.operations.startLiveSessionAsHost(actor, sessionId, this.requestId(req));
+  }
+
+  @Put('live-sessions/:sessionId/participants')
+  @RequirePermissions('live_sessions:write')
+  configureLiveSessionParticipants(
+    @CurrentUser() actor: User,
+    @Param('sessionId', ParseUUIDPipe) sessionId: string,
+    @Body() dto: AdminConfigureParticipantsDto,
+    @Req() req: Request,
+  ) {
+    return this.operations.configureLiveSessionParticipants(
+      actor,
+      sessionId,
+      dto,
+      this.requestId(req),
+    );
+  }
+
+  @Get('zoom/meetings')
+  @RequirePermissions('live_sessions:read')
+  listZoomMeetings(@Query() query: AdminZoomMeetingsQueryDto) {
+    return this.operations.listZoomMeetings(query);
   }
 
   @Get('enrollments')
@@ -474,6 +567,12 @@ export class AdminController {
   @RequirePermissions('diagnostics:read')
   diagnoseMux() {
     return this.troubleshooting.diagnoseMux();
+  }
+
+  @Get('troubleshooting/zoom')
+  @RequirePermissions('diagnostics:read')
+  diagnoseZoom() {
+    return this.troubleshooting.diagnoseZoom();
   }
 
   @Get('troubleshooting/actions')

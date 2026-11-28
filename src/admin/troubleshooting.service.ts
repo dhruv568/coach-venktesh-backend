@@ -12,6 +12,7 @@ import { RemoteConfigService } from '../remote-config/remote-config.service.js';
 import { AuditService } from './audit.service.js';
 import { IntegrationsHealthService } from './integrations-health.service.js';
 import { MuxService } from '../mux/mux.service.js';
+import { ZoomService } from '../zoom/zoom.service.js';
 import type { ExecuteRepairActionDto } from './admin.dto.js';
 
 export interface RepairActionDefinition {
@@ -140,6 +141,7 @@ export class TroubleshootingService {
     private readonly remoteConfig: RemoteConfigService,
     private readonly audit: AuditService,
     private readonly mux: MuxService,
+    private readonly zoom: ZoomService,
   ) {}
 
   async getSystemDiagnostics() {
@@ -545,6 +547,87 @@ export class TroubleshootingService {
       failedLessons,
       missingAssets,
       playbackConfigErrors,
+      webhooks: {
+        configured: configuration.webhookSecretConfigured,
+        processedCount: webhookCounts['PROCESSED'] ?? 0,
+        ignoredCount: webhookCounts['IGNORED'] ?? 0,
+        failedCount: webhookCounts['FAILED'] ?? 0,
+        recentEvents: recentWebhooks,
+      },
+    };
+  }
+
+  async diagnoseZoom() {
+    const configuration = this.zoom.getConfigInspection();
+    const connectivity = await this.zoom.checkApiConnectivity();
+    const now = new Date();
+
+    const [
+      totalSessions,
+      linkedSessions,
+      syncErrorSessions,
+      upcomingUnlinkedSessions,
+      recentWebhooks,
+      webhookTotals,
+    ] = await Promise.all([
+      this.prisma.liveSession.count(),
+      this.prisma.liveSession.count({ where: { zoomMeetingId: { not: null } } }),
+      this.prisma.liveSession.findMany({
+        where: { zoomSyncError: { not: null } },
+        select: {
+          id: true,
+          title: true,
+          sessionStatus: true,
+          zoomMeetingId: true,
+          zoomMeetingStatus: true,
+          zoomSyncError: true,
+          zoomLastSyncedAt: true,
+        },
+        orderBy: { updatedAt: 'desc' },
+        take: 25,
+      }),
+      this.prisma.liveSession.count({
+        where: {
+          mediaProvider: 'zoom',
+          zoomMeetingId: null,
+          sessionStatus: { in: ['SCHEDULED', 'LIVE'] },
+          endAt: { gte: now },
+        },
+      }),
+      this.prisma.zoomWebhookEvent.findMany({
+        orderBy: { processedAt: 'desc' },
+        take: 20,
+        select: {
+          id: true,
+          eventId: true,
+          eventType: true,
+          zoomMeetingId: true,
+          status: true,
+          errorSummary: true,
+          processedAt: true,
+        },
+      }),
+      this.prisma.zoomWebhookEvent.groupBy({
+        by: ['status'],
+        _count: { _all: true },
+      }),
+    ]);
+
+    const webhookCounts: Record<string, number> = {};
+    for (const row of webhookTotals) {
+      webhookCounts[row.status] = row._count._all;
+    }
+
+    return {
+      configuration,
+      connectivity,
+      summary: {
+        totalSessions,
+        linkedSessions,
+        syncErrorCount: syncErrorSessions.length,
+        upcomingUnlinkedCount: upcomingUnlinkedSessions,
+      },
+      syncErrorSessions,
       webhooks: {
         configured: configuration.webhookSecretConfigured,
         processedCount: webhookCounts['PROCESSED'] ?? 0,

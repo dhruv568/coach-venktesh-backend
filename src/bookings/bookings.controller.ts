@@ -56,4 +56,12 @@ export class BookingsController {
   ) {
     return this.bookingsService.rescheduleBooking(user.id, bookingId, dto.newStartAt);
   }
+
+  @Post(':bookingId/join')
+  async joinBooking(
+    @CurrentUser() user: User & { profile: UserProfile | null },
+    @Param('bookingId') bookingId: string,
+  ) {
+    return this.bookingsService.joinBooking(user.id, bookingId);
+  }
 }

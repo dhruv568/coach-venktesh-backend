@@ -4,44 +4,150 @@ import {
   BadRequestException,
   ForbiddenException,
   ConflictException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service.js';
 import { QueryLiveSessionsDto } from './dto/query-live-sessions.dto.js';
 import { RegisterSessionDto } from './dto/register-session.dto.js';
 import { PaginatedResult } from '../bookings/bookings.service.js';
+import { NotificationHooksService } from '../notifications/notification-hooks.service.js';
 import {
   LiveSessionAccessType,
   LiveSessionStatus,
   PublicationStatus,
   RegistrationStatus,
+  type Prisma,
 } from '../generated/prisma/client.js';
+
+const JOIN_EARLY_WINDOW_MS = 15 * 60_000;
 
 @Injectable()
 export class LiveService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly notifications: NotificationHooksService,
+  ) {}
 
-  async listPublishedSessions(query: QueryLiveSessionsDto): Promise<PaginatedResult<unknown>> {
+  private async evaluateEligibility(
+    tx: Prisma.TransactionClient | PrismaService,
+    session: {
+      id: string;
+      accessType: LiveSessionAccessType;
+      courseId: string | null;
+    },
+    userId?: string,
+  ): Promise<{ eligible: boolean; reason: string | null }> {
+    if (!userId) {
+      return {
+        eligible: session.accessType === LiveSessionAccessType.FREE,
+        reason: session.accessType === LiveSessionAccessType.FREE ? null : 'Sign in required to verify access',
+      };
+    }
+
+    if (session.accessType === LiveSessionAccessType.FREE) {
+      return { eligible: true, reason: null };
+    }
+
+    const granted = await tx.liveSessionParticipant.findUnique({
+      where: { sessionId_userId: { sessionId: session.id, userId } },
+      select: { id: true },
+    });
+    if (granted) {
+      return { eligible: true, reason: null };
+    }
+
+    if (session.accessType === LiveSessionAccessType.ENROLLMENT_RESTRICTED) {
+      if (!session.courseId) {
+        return { eligible: false, reason: 'Restricted session missing course reference' };
+      }
+      const enrollment = await tx.enrollment.findUnique({
+        where: { userId_courseId: { userId, courseId: session.courseId } },
+      });
+      if (enrollment && enrollment.enrollmentStatus === 'ACTIVE') {
+        return { eligible: true, reason: null };
+      }
+      return { eligible: false, reason: 'Access restricted: Enrolled course students only' };
+    }
+
+    if (session.accessType === LiveSessionAccessType.PAID) {
+      const paidOrder = await tx.paymentOrder.findFirst({
+        where: {
+          userId,
+          liveSessionId: session.id,
+          purpose: 'LIVE_SESSION',
+          status: 'CAPTURED',
+        },
+        select: { id: true },
+      });
+      if (paidOrder) {
+        return { eligible: true, reason: null };
+      }
+      return { eligible: false, reason: 'Paid live class registration requires verified payment checkout' };
+    }
+
+    if (session.accessType === LiveSessionAccessType.INVITE_ONLY) {
+      return { eligible: false, reason: 'Access restricted: Eligible invited participants only' };
+    }
+
+    return { eligible: false, reason: 'Access restricted' };
+  }
+
+  private computeCanJoin(
+    session: {
+      sessionStatus: LiveSessionStatus;
+      startAt: Date;
+      endAt: Date;
+      zoomJoinUrl: string | null;
+      externalSessionReference: string | null;
+    },
+    eligible: boolean,
+    now: Date,
+  ): boolean {
+    if (!eligible) return false;
+    if (session.sessionStatus === LiveSessionStatus.CANCELLED) return false;
+    if (session.sessionStatus === LiveSessionStatus.COMPLETED || session.endAt <= now) return false;
+    if (!session.zoomJoinUrl && !session.externalSessionReference) return false;
+    if (session.sessionStatus === LiveSessionStatus.LIVE) return true;
+    return now.getTime() >= session.startAt.getTime() - JOIN_EARLY_WINDOW_MS;
+  }
+
+  async listPublishedSessions(
+    query: QueryLiveSessionsDto,
+    userId?: string,
+  ): Promise<PaginatedResult<unknown>> {
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;
     const skip = (page - 1) * pageSize;
+    const now = new Date();
 
-    const where: Record<string, unknown> = {
+    const where: Prisma.LiveSessionWhereInput = {
       publicationStatus: PublicationStatus.PUBLISHED,
     };
 
     if (query.status) {
-      where['sessionStatus'] = query.status;
+      where.sessionStatus = query.status;
+    } else if (query.timeframe === 'upcoming') {
+      where.sessionStatus = { in: [LiveSessionStatus.SCHEDULED, LiveSessionStatus.LIVE] };
+      where.endAt = { gte: now };
+    } else if (query.timeframe === 'completed') {
+      where.OR = [
+        { sessionStatus: LiveSessionStatus.COMPLETED },
+        { sessionStatus: LiveSessionStatus.SCHEDULED, endAt: { lt: now } },
+      ];
+    } else if (query.timeframe === 'cancelled') {
+      where.sessionStatus = LiveSessionStatus.CANCELLED;
+    } else if (query.timeframe === 'past') {
+      where.OR = [
+        { sessionStatus: { in: [LiveSessionStatus.COMPLETED, LiveSessionStatus.CANCELLED] } },
+        { endAt: { lt: now } },
+      ];
     }
 
     if (query.from || query.to) {
-      const startAtCondition: Record<string, Date> = {};
-      if (query.from) {
-        startAtCondition['gte'] = new Date(query.from);
-      }
-      if (query.to) {
-        startAtCondition['lte'] = new Date(query.to);
-      }
-      where['startAt'] = startAtCondition;
+      const startAtCondition: Prisma.DateTimeFilter = {};
+      if (query.from) startAtCondition.gte = new Date(query.from);
+      if (query.to) startAtCondition.lte = new Date(query.to);
+      where.startAt = startAtCondition;
     }
 
     const [sessions, total] = await Promise.all([
@@ -49,15 +155,17 @@ export class LiveService {
         where,
         skip,
         take: pageSize,
-        orderBy: { startAt: 'asc' },
+        orderBy: { startAt: query.timeframe === 'completed' || query.timeframe === 'past' ? 'desc' : 'asc' },
         select: {
           id: true,
           title: true,
           slug: true,
           description: true,
+          thumbnailReference: true,
           instructorName: true,
           startAt: true,
           endAt: true,
+          timezone: true,
           durationMinutes: true,
           capacity: true,
           accessType: true,
@@ -65,6 +173,10 @@ export class LiveService {
           courseId: true,
           priceMinor: true,
           currency: true,
+          zoomJoinUrl: true,
+          externalSessionReference: true,
+          cancelledAt: true,
+          cancellationReason: true,
           _count: {
             select: {
               registrations: {
@@ -72,34 +184,68 @@ export class LiveService {
               },
             },
           },
+          ...(userId
+            ? {
+                registrations: {
+                  where: { userId },
+                  select: { status: true },
+                },
+              }
+            : {}),
         },
       }),
       this.prisma.liveSession.count({ where }),
     ]);
 
-    const items = sessions.map((session) => ({
-      id: session.id,
-      title: session.title,
-      slug: session.slug,
-      description: session.description,
-      instructorName: session.instructorName,
-      startAt: session.startAt,
-      endAt: session.endAt,
-      durationMinutes: session.durationMinutes,
-      capacity: session.capacity,
-      accessType: session.accessType,
-      sessionStatus: session.sessionStatus,
-      courseId: session.courseId,
-      priceMinor: session.priceMinor,
-      currency: session.currency,
-      registeredCount: session._count.registrations,
-    }));
+    const items = await Promise.all(
+      sessions.map(async (session) => {
+        const eligibility = await this.evaluateEligibility(this.prisma, session, userId);
+        const isRegistered =
+          userId !== undefined &&
+          Array.isArray((session as { registrations?: Array<{ status: RegistrationStatus }> }).registrations) &&
+          (session as { registrations?: Array<{ status: RegistrationStatus }> }).registrations![0]?.status ===
+            RegistrationStatus.REGISTERED;
+
+        // Sensitive fields (mediaProvider, externalSessionReference, zoomJoinUrl, zoomStartUrl)
+        // are intentionally omitted from public listing payloads.
+        return {
+          id: session.id,
+          title: session.title,
+          slug: session.slug,
+          description: session.description,
+          thumbnailReference: session.thumbnailReference,
+          instructorName: session.instructorName,
+          startAt: session.startAt,
+          endAt: session.endAt,
+          timezone: session.timezone,
+          durationMinutes: session.durationMinutes,
+          capacity: session.capacity,
+          accessType: session.accessType,
+          sessionStatus: session.sessionStatus,
+          courseId: session.courseId,
+          priceMinor: session.priceMinor,
+          currency: session.currency,
+          cancelledAt: session.cancelledAt,
+          cancellationReason: session.cancellationReason,
+          hasMeetingLink: Boolean(session.zoomJoinUrl || session.externalSessionReference),
+          registeredCount: session._count.registrations,
+          ...(userId
+            ? {
+                isRegistered,
+                isEligible: eligibility.eligible,
+                canJoin: this.computeCanJoin(session, eligibility.eligible, now),
+              }
+            : {}),
+        };
+      }),
+    );
 
     return { items, total, page, pageSize };
   }
 
   async getPublishedSessionById(sessionId: string, userId?: string) {
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId);
+    const now = new Date();
     const session = await this.prisma.liveSession.findFirst({
       where: {
         ...(isUuid ? { id: sessionId } : { slug: sessionId }),
@@ -110,9 +256,11 @@ export class LiveService {
         title: true,
         slug: true,
         description: true,
+        thumbnailReference: true,
         instructorName: true,
         startAt: true,
         endAt: true,
+        timezone: true,
         durationMinutes: true,
         capacity: true,
         accessType: true,
@@ -120,6 +268,10 @@ export class LiveService {
         courseId: true,
         priceMinor: true,
         currency: true,
+        zoomJoinUrl: true,
+        externalSessionReference: true,
+        cancelledAt: true,
+        cancellationReason: true,
         _count: {
           select: {
             registrations: {
@@ -148,15 +300,18 @@ export class LiveService {
     }
 
     const userRegistration = session.registrations?.[0] ?? null;
+    const eligibility = await this.evaluateEligibility(this.prisma, session, userId);
 
     return {
       id: session.id,
       title: session.title,
       slug: session.slug,
       description: session.description,
+      thumbnailReference: session.thumbnailReference,
       instructorName: session.instructorName,
       startAt: session.startAt,
       endAt: session.endAt,
+      timezone: session.timezone,
       durationMinutes: session.durationMinutes,
       capacity: session.capacity,
       accessType: session.accessType,
@@ -164,10 +319,101 @@ export class LiveService {
       courseId: session.courseId,
       priceMinor: session.priceMinor,
       currency: session.currency,
+      cancelledAt: session.cancelledAt,
+      cancellationReason: session.cancellationReason,
+      hasMeetingLink: Boolean(session.zoomJoinUrl || session.externalSessionReference),
       registeredCount: session._count.registrations,
       isRegistered: userRegistration?.status === RegistrationStatus.REGISTERED,
       registration: userRegistration?.status === RegistrationStatus.REGISTERED ? userRegistration : null,
+      isEligible: eligibility.eligible,
+      eligibilityReason: eligibility.reason,
+      canJoin: this.computeCanJoin(session, eligibility.eligible, now),
     };
+  }
+
+  async joinSession(userId: string, sessionId: string) {
+    const now = new Date();
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId);
+
+    return this.prisma.$transaction(async (tx) => {
+      const session = await tx.liveSession.findFirst({
+        where: {
+          ...(isUuid ? { id: sessionId } : { slug: sessionId }),
+          publicationStatus: PublicationStatus.PUBLISHED,
+        },
+      });
+
+      if (!session) {
+        throw new NotFoundException('Live session not found');
+      }
+
+      if (session.sessionStatus === LiveSessionStatus.CANCELLED) {
+        throw new BadRequestException('This live session has been cancelled');
+      }
+
+      if (session.sessionStatus === LiveSessionStatus.COMPLETED || session.endAt <= now) {
+        throw new BadRequestException('This live session has already ended');
+      }
+
+      const eligibility = await this.evaluateEligibility(tx, session, userId);
+      if (!eligibility.eligible) {
+        throw new ForbiddenException(eligibility.reason ?? 'You are not eligible to join this live session');
+      }
+
+      const existingRegistration = await tx.liveSessionRegistration.findUnique({
+        where: { userId_sessionId: { userId, sessionId: session.id } },
+      });
+
+      if (!existingRegistration || existingRegistration.status !== RegistrationStatus.REGISTERED) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('live_session_register_' || ${session.id}))`;
+        const registeredCount = await tx.liveSessionRegistration.count({
+          where: { sessionId: session.id, status: RegistrationStatus.REGISTERED },
+        });
+        if (registeredCount >= session.capacity) {
+          throw new ConflictException('This live class has reached maximum attendee capacity');
+        }
+        await tx.liveSessionRegistration.upsert({
+          where: { userId_sessionId: { userId, sessionId: session.id } },
+          create: {
+            userId,
+            sessionId: session.id,
+            status: RegistrationStatus.REGISTERED,
+            reminderEnabled: true,
+            registeredAt: now,
+          },
+          update: {
+            status: RegistrationStatus.REGISTERED,
+            cancelledAt: null,
+            registeredAt: now,
+          },
+        });
+      }
+
+      if (
+        session.sessionStatus !== LiveSessionStatus.LIVE &&
+        now.getTime() < session.startAt.getTime() - JOIN_EARLY_WINDOW_MS
+      ) {
+        throw new BadRequestException(
+          'Meeting room opens 15 minutes before the scheduled start time',
+        );
+      }
+
+      const joinUrl = session.zoomJoinUrl ?? session.externalSessionReference;
+      if (!joinUrl) {
+        throw new ServiceUnavailableException('Meeting link is not available for this session yet');
+      }
+
+      // Strictly return participant join URL only; never expose zoomStartUrl or server credentials.
+      return {
+        sessionId: session.id,
+        title: session.title,
+        startAt: session.startAt,
+        endAt: session.endAt,
+        timezone: session.timezone,
+        sessionStatus: session.sessionStatus,
+        joinUrl,
+      };
+    });
   }
 
   async register(userId: string, sessionId: string, dto: RegisterSessionDto) {
@@ -193,26 +439,16 @@ export class LiveService {
         throw new BadRequestException('Cannot register for a completed or past live session');
       }
 
-      // 2. Enforce access rules
-      if (session.accessType === LiveSessionAccessType.ENROLLMENT_RESTRICTED) {
-        if (!session.courseId) {
+      // 2. Enforce access rules (including explicit participant grants and verified paid orders)
+      const eligibility = await this.evaluateEligibility(tx, session, userId);
+      if (!eligibility.eligible) {
+        if (
+          session.accessType === LiveSessionAccessType.ENROLLMENT_RESTRICTED &&
+          !session.courseId
+        ) {
           throw new BadRequestException('Restricted session missing course reference');
         }
-
-        const enrollment = await tx.enrollment.findUnique({
-          where: {
-            userId_courseId: {
-              userId,
-              courseId: session.courseId,
-            },
-          },
-        });
-
-        if (!enrollment || enrollment.enrollmentStatus !== 'ACTIVE') {
-          throw new ForbiddenException('Access restricted: Enrolled course students only');
-        }
-      } else if (session.accessType === LiveSessionAccessType.PAID) {
-        throw new ForbiddenException('Paid live class registration requires verified payment checkout');
+        throw new ForbiddenException(eligibility.reason ?? 'Access restricted');
       }
 
       // 3. Check capacity under lock
@@ -263,7 +499,7 @@ export class LiveService {
         },
       });
 
-      // 5. Seed foundation reminder preference (60 minutes prior)
+      // 5. Seed foundation reminder preference (60 minutes prior) & future FCM reminder hook
       if (dto.reminderEnabled !== false) {
         const reminderInstant = new Date(session.startAt.getTime() - 60 * 60 * 1000);
         if (reminderInstant > now) {
@@ -298,6 +534,17 @@ export class LiveService {
               },
             });
           }
+
+          await this.notifications.prepareLiveSessionReminder(
+            {
+              id: session.id,
+              title: session.title,
+              startAt: session.startAt,
+              timezone: session.timezone,
+            },
+            reminderInstant,
+            tx,
+          );
         }
       }
 

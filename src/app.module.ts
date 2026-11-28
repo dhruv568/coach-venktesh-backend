@@ -12,6 +12,8 @@ import { ScheduleModule } from './schedule/schedule.module.js';
 import { RemoteConfigModule } from './remote-config/remote-config.module.js';
 import { AdminModule } from './admin/admin.module.js';
 import { MuxModule } from './mux/mux.module.js';
+import { ZoomModule } from './zoom/zoom.module.js';
+import { NotificationsModule } from './notifications/notifications.module.js';
 
 @Module({
   imports: [
@@ -21,7 +23,9 @@ import { MuxModule } from './mux/mux.module.js';
       ignoreEnvFile: process.env['NODE_ENV'] === 'test' || process.env['NODE_ENV'] === 'production',
       validate: validateEnvironment,
     }),
+    NotificationsModule,
     MuxModule,
+    ZoomModule,
     RemoteConfigModule,
     PaymentsModule, CoursesModule,
     BookingsModule,

@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { inspectMuxConfiguration } from '../mux/mux-config.js';
+import { inspectZoomConfiguration } from '../zoom/zoom-config.js';
 
 export type HealthStatusLevel = 'Healthy' | 'Degraded' | 'Unavailable' | 'Not Configured';
 
@@ -81,14 +82,7 @@ export class IntegrationsHealthService {
       this.hasNonEmpty('FIREBASE_PRIVATE_KEY');
 
     // 5. Zoom Live Sessions
-    const zoomAll =
-      this.hasNonEmpty('ZOOM_ACCOUNT_ID') &&
-      this.hasNonEmpty('ZOOM_CLIENT_ID') &&
-      this.hasNonEmpty('ZOOM_CLIENT_SECRET');
-    const zoomAny =
-      this.hasNonEmpty('ZOOM_ACCOUNT_ID') ||
-      this.hasNonEmpty('ZOOM_CLIENT_ID') ||
-      this.hasNonEmpty('ZOOM_CLIENT_SECRET');
+    const zoomInspection = inspectZoomConfiguration(this.config);
 
     return [
       {
@@ -131,13 +125,9 @@ export class IntegrationsHealthService {
       {
         key: 'zoom',
         name: 'Zoom Live Classes',
-        status: zoomAll ? 'Healthy' : zoomAny ? 'Degraded' : 'Not Configured',
-        configured: zoomAll,
-        summary: zoomAll
-          ? 'Zoom OAuth credentials configured.'
-          : zoomAny
-            ? 'Partial Zoom credentials detected.'
-            : 'Zoom integration not configured yet.',
+        status: zoomInspection.status,
+        configured: zoomInspection.status === 'Healthy',
+        summary: zoomInspection.summary,
       },
     ];
   }

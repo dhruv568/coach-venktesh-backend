@@ -15,7 +15,8 @@ export interface AuditRecordInput {
   requestId: string;
 }
 
-const SENSITIVE_KEY_PATTERN = /(token|secret|password|otp|codeHash|apiKey|privateKey|signature|rawBody)/i;
+const SENSITIVE_KEY_PATTERN =
+  /(token|secret|password|passcode|otp|codeHash|apiKey|privateKey|signature|rawBody|startUrl|zoomStartUrl|zak)/i;
 
 export function sanitizeAuditValue(value: unknown, depth = 0): unknown {
   if (value === null || value === undefined) return null;

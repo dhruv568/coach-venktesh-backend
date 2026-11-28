@@ -3,11 +3,13 @@ import {
   NotFoundException,
   BadRequestException,
   ConflictException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service.js';
 import { AvailabilityService } from './availability.service.js';
 import { CreateBookingDto } from './dto/create-booking.dto.js';
 import { QueryBookingsDto } from './dto/query-bookings.dto.js';
+import { ZoomService } from '../zoom/zoom.service.js';
 import { BookingStatus, BookingPaymentStatus } from '../generated/prisma/client.js';
 
 export interface PaginatedResult<T> {
@@ -24,7 +26,15 @@ export class BookingsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly availabilityService: AvailabilityService,
+    private readonly zoom: ZoomService,
   ) {}
+
+  private sanitizeBookingForUser<T extends Record<string, unknown>>(booking: T): Omit<T, 'zoomStartUrl' | 'zoomSyncError'> {
+    const safe = { ...booking };
+    delete safe['zoomStartUrl'];
+    delete safe['zoomSyncError'];
+    return safe as Omit<T, 'zoomStartUrl' | 'zoomSyncError'>;
+  }
 
   async createBooking(userId: string, dto: CreateBookingDto) {
     const startAt = new Date(dto.startAt);
@@ -205,7 +215,23 @@ export class BookingsService {
         },
       });
 
-      return updated;
+      if (booking.zoomMeetingId && this.zoom.isEnabled()) {
+        try {
+          await this.zoom.cancelMeeting(booking.zoomMeetingId);
+          await tx.booking.update({
+            where: { id: bookingId },
+            data: { zoomMeetingStatus: 'CANCELLED', zoomLastSyncedAt: new Date(), zoomSyncError: null },
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message.slice(0, 300) : 'Zoom cancellation failed';
+          await tx.booking.update({
+            where: { id: bookingId },
+            data: { zoomSyncError: msg, zoomLastSyncedAt: new Date() },
+          });
+        }
+      }
+
+      return this.sanitizeBookingForUser(updated);
     });
   }
 
@@ -304,7 +330,32 @@ export class BookingsService {
         });
       }
 
-      return updated;
+      if (booking.zoomMeetingId && this.zoom.isEnabled()) {
+        try {
+          const synced = await this.zoom.updateMeeting(booking.zoomMeetingId, {
+            startAt: newStartAt,
+            durationMinutes: booking.service.durationMinutes,
+            timezone: 'Asia/Kolkata',
+          });
+          await tx.booking.update({
+            where: { id: bookingId },
+            data: {
+              zoomJoinUrl: synced.joinUrl,
+              ...(synced.startUrl ? { zoomStartUrl: synced.startUrl } : {}),
+              zoomLastSyncedAt: new Date(),
+              zoomSyncError: null,
+            },
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message.slice(0, 300) : 'Zoom reschedule sync failed';
+          await tx.booking.update({
+            where: { id: bookingId },
+            data: { zoomSyncError: msg, zoomLastSyncedAt: new Date() },
+          });
+        }
+      }
+
+      return this.sanitizeBookingForUser(updated);
     });
   }
 
@@ -354,7 +405,12 @@ export class BookingsService {
       this.prisma.booking.count({ where }),
     ]);
 
-    return { items, total, page, pageSize };
+    return {
+      items: items.map((item) => this.sanitizeBookingForUser(item)),
+      total,
+      page,
+      pageSize,
+    };
   }
 
   async getBookingById(userId: string, bookingId: string) {
@@ -392,6 +448,37 @@ export class BookingsService {
       throw new NotFoundException('Booking not found');
     }
 
-    return booking;
+    return this.sanitizeBookingForUser(booking);
+  }
+
+  async joinBooking(userId: string, bookingId: string) {
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+      include: { service: { select: { title: true } } },
+    });
+    if (!booking || booking.userId !== userId) {
+      throw new NotFoundException('Booking not found');
+    }
+    if (booking.status === BookingStatus.CANCELLED || booking.status === BookingStatus.EXPIRED) {
+      throw new BadRequestException('Cannot join a cancelled or expired consultation booking');
+    }
+    if (booking.status === BookingStatus.COMPLETED || booking.endAt <= new Date()) {
+      throw new BadRequestException('This consultation booking has already ended');
+    }
+    if (booking.status !== BookingStatus.CONFIRMED) {
+      throw new BadRequestException('Booking must be confirmed before joining');
+    }
+    if (!booking.zoomJoinUrl) {
+      throw new ServiceUnavailableException('Zoom meeting link is not ready for this consultation yet');
+    }
+
+    // Never return zoomStartUrl to booking owner.
+    return {
+      bookingId: booking.id,
+      title: booking.service.title,
+      startAt: booking.startAt,
+      endAt: booking.endAt,
+      joinUrl: booking.zoomJoinUrl,
+    };
   }
 }

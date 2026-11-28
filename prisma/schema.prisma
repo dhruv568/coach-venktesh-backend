@@ -53,6 +53,8 @@ model User {
   createdConfigVersions    RemoteConfigVersion[]      @relation("ConfigCreatedBy")
   publishedConfigVersions  RemoteConfigVersion[]      @relation("ConfigPublishedBy")
   troubleshootingOps       TroubleshootingOperation[]
+  eligibleLiveSessions     LiveSessionParticipant[]   @relation("ParticipantUser")
+  grantedLiveSessions      LiveSessionParticipant[]   @relation("ParticipantGrantedBy")
 
   @@map("users")
 }
@@ -351,6 +353,7 @@ enum LiveSessionAccessType {
   FREE
   ENROLLMENT_RESTRICTED
   PAID
+  INVITE_ONLY
 }
 
 enum LiveSessionStatus {
@@ -458,6 +461,13 @@ model Booking {
   rescheduledFromId     String?              @map("rescheduled_from_id") @db.Uuid
   clientNotes           String?              @map("client_notes") @db.VarChar(1000)
   idempotencyKey        String?              @unique @map("idempotency_key") @db.VarChar(128)
+  zoomMeetingId         String?              @unique @map("zoom_meeting_id") @db.VarChar(64)
+  zoomMeetingUuid       String?              @map("zoom_meeting_uuid") @db.VarChar(128)
+  zoomJoinUrl           String?              @map("zoom_join_url") @db.VarChar(1000)
+  zoomStartUrl          String?              @map("zoom_start_url") @db.Text
+  zoomMeetingStatus     String?              @map("zoom_meeting_status") @db.VarChar(40)
+  zoomSyncError         String?              @map("zoom_sync_error") @db.VarChar(300)
+  zoomLastSyncedAt      DateTime?            @map("zoom_last_synced_at") @db.Timestamptz(6)
   createdAt             DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt             DateTime             @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -476,9 +486,11 @@ model LiveSession {
   title                    String                @db.VarChar(200)
   slug                     String                @unique @db.VarChar(220)
   description              String                @db.Text
+  thumbnailReference       String?               @map("thumbnail_reference") @db.VarChar(500)
   instructorName           String                @map("instructor_name") @db.VarChar(100)
   startAt                  DateTime              @map("start_at") @db.Timestamptz(6)
   endAt                    DateTime              @map("end_at") @db.Timestamptz(6)
+  timezone                 String                @default("Asia/Kolkata") @db.VarChar(64)
   durationMinutes          Int                   @map("duration_minutes")
   capacity                 Int                   @default(100)
   accessType               LiveSessionAccessType @default(FREE) @map("access_type")
@@ -486,18 +498,79 @@ model LiveSession {
   publicationStatus        PublicationStatus     @default(DRAFT) @map("publication_status")
   mediaProvider            String?               @map("media_provider") @db.VarChar(100)
   externalSessionReference String?               @map("external_session_reference") @db.VarChar(500)
+  zoomMeetingId            String?               @unique @map("zoom_meeting_id") @db.VarChar(64)
+  zoomMeetingUuid          String?               @map("zoom_meeting_uuid") @db.VarChar(128)
+  zoomHostUserId           String?               @map("zoom_host_user_id") @db.VarChar(128)
+  zoomJoinUrl              String?               @map("zoom_join_url") @db.VarChar(1000)
+  zoomStartUrl             String?               @map("zoom_start_url") @db.Text
+  zoomPasscode             String?               @map("zoom_passcode") @db.VarChar(64)
+  zoomMeetingStatus        String?               @map("zoom_meeting_status") @db.VarChar(40)
+  zoomSyncError            String?               @map("zoom_sync_error") @db.VarChar(300)
+  zoomLastSyncedAt         DateTime?             @map("zoom_last_synced_at") @db.Timestamptz(6)
+  cancelledAt              DateTime?             @map("cancelled_at") @db.Timestamptz(6)
+  cancellationReason       String?               @map("cancellation_reason") @db.VarChar(500)
   courseId                 String?               @map("course_id") @db.Uuid
   priceMinor               Int                   @default(0) @map("price_minor")
   currency                 String                @default("INR") @db.VarChar(3)
   createdAt                DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt                DateTime              @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  course        Course?                   @relation(fields: [courseId], references: [id], onDelete: Restrict)
-  registrations LiveSessionRegistration[]
+  course               Course?                   @relation(fields: [courseId], references: [id], onDelete: Restrict)
+  registrations        LiveSessionRegistration[]
+  eligibleParticipants LiveSessionParticipant[]
 
   @@index([publicationStatus, sessionStatus, startAt])
   @@index([courseId])
   @@map("live_sessions")
+}
+
+model LiveSessionParticipant {
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  sessionId       String   @map("session_id") @db.Uuid
+  userId          String   @map("user_id") @db.Uuid
+  grantedByUserId String?  @map("granted_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  session   LiveSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  user      User        @relation("ParticipantUser", fields: [userId], references: [id], onDelete: Cascade)
+  grantedBy User?       @relation("ParticipantGrantedBy", fields: [grantedByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([sessionId, userId])
+  @@index([userId])
+  @@map("live_session_participants")
+}
+
+model ZoomWebhookEvent {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  eventId        String    @unique @map("event_id") @db.VarChar(128)
+  eventType      String    @map("event_type") @db.VarChar(80)
+  payloadHash    String    @unique @map("payload_hash") @db.VarChar(64)
+  zoomMeetingId  String?   @map("zoom_meeting_id") @db.VarChar(64)
+  eventTimestamp DateTime? @map("event_timestamp") @db.Timestamptz(6)
+  status         String    @default("PROCESSED") @db.VarChar(30)
+  errorSummary   String?   @map("error_summary") @db.VarChar(300)
+  processedAt    DateTime  @default(now()) @map("processed_at") @db.Timestamptz(6)
+
+  @@index([eventType, processedAt(sort: Desc)])
+  @@index([zoomMeetingId])
+  @@map("zoom_webhook_events")
+}
+
+model NotificationHookEvent {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  hookType       String    @map("hook_type") @db.VarChar(60)
+  entityType     String    @map("entity_type") @db.VarChar(40)
+  entityId       String    @map("entity_id") @db.Uuid
+  targetAudience String    @map("target_audience") @db.VarChar(40)
+  title          String    @db.VarChar(200)
+  payload        Json      @db.JsonB
+  scheduledFor   DateTime? @map("scheduled_for") @db.Timestamptz(6)
+  status         String    @default("PREPARED_NO_PROVIDER") @db.VarChar(40)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([entityType, entityId, createdAt(sort: Desc)])
+  @@index([hookType, status])
+  @@map("notification_hook_events")
 }
 
 model LiveSessionRegistration {

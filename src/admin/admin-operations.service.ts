@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import {
   BadRequestException,
   ConflictException,
@@ -10,15 +11,21 @@ import type { Prisma, User } from '../generated/prisma/client.js';
 import { PrismaService } from '../database/prisma.service.js';
 import { maskPhone } from '../auth/permissions.js';
 import { AuditService } from './audit.service.js';
+import { ZoomService } from '../zoom/zoom.service.js';
+import { NotificationHooksService } from '../notifications/notification-hooks.service.js';
 import type {
   AdminBookingsQueryDto,
+  AdminCancelLiveSessionDto,
+  AdminConfigureParticipantsDto,
   AdminCreateConsultationDto,
   AdminCreateLiveSessionDto,
+  AdminLiveSessionsQueryDto,
   AdminPageQueryDto,
   AdminPaymentsQueryDto,
   AdminUpdateBookingStatusDto,
   AdminUpdateConsultationDto,
   AdminUpdateLiveSessionDto,
+  AdminZoomMeetingsQueryDto,
 } from './admin.dto.js';
 
 @Injectable()
@@ -27,6 +34,8 @@ export class AdminOperationsService {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly config: ConfigService,
+    private readonly zoom: ZoomService,
+    private readonly notifications: NotificationHooksService,
   ) {}
 
   async listConsultationServices() {
@@ -196,6 +205,22 @@ export class AdminOperationsService {
         });
       }
 
+      if (dto.status === 'CANCELLED' && booking.zoomMeetingId && this.zoom.isEnabled()) {
+        try {
+          await this.zoom.cancelMeeting(booking.zoomMeetingId);
+          await tx.booking.update({
+            where: { id: bookingId },
+            data: { zoomMeetingStatus: 'CANCELLED', zoomLastSyncedAt: new Date(), zoomSyncError: null },
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message.slice(0, 300) : 'Zoom cancellation failed';
+          await tx.booking.update({
+            where: { id: bookingId },
+            data: { zoomSyncError: msg, zoomLastSyncedAt: new Date() },
+          });
+        }
+      }
+
       await this.audit.record(
         {
           actorUserId: actor.id,
@@ -215,19 +240,119 @@ export class AdminOperationsService {
     });
   }
 
-  private isZoomConfigured(): boolean {
-    const acct = this.config.get<string>('ZOOM_ACCOUNT_ID') ?? process.env['ZOOM_ACCOUNT_ID'];
-    const cid = this.config.get<string>('ZOOM_CLIENT_ID') ?? process.env['ZOOM_CLIENT_ID'];
-    const csec = this.config.get<string>('ZOOM_CLIENT_SECRET') ?? process.env['ZOOM_CLIENT_SECRET'];
-    return Boolean(acct?.trim() && cid?.trim() && csec?.trim());
+  private validateTimezone(tz?: string): string {
+    const candidate = (tz ?? 'Asia/Kolkata').trim() || 'Asia/Kolkata';
+    try {
+      Intl.DateTimeFormat(undefined, { timeZone: candidate });
+      return candidate;
+    } catch {
+      throw new BadRequestException('Invalid IANA timezone');
+    }
   }
 
-  async listLiveSessions(query: AdminPageQueryDto) {
+  private buildSlug(title: string, requestedSlug?: string): string {
+    if (requestedSlug?.trim()) return requestedSlug.trim();
+    const base = title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 180) || 'live-session';
+    return `${base}-${randomBytes(3).toString('hex')}`;
+  }
+
+  private async verifyParticipantUsersExist(userIds: string[]): Promise<string[]> {
+    const unique = Array.from(new Set(userIds));
+    if (unique.length === 0) return [];
+    const found = await this.prisma.user.findMany({
+      where: { id: { in: unique } },
+      select: { id: true },
+    });
+    if (found.length !== unique.length) {
+      throw new BadRequestException('One or more eligible participant user IDs do not exist');
+    }
+    return unique;
+  }
+
+  private async recordZoomIntegrationFailure(
+    operationName: string,
+    sessionId: string,
+    message: string,
+    requestId: string,
+  ): Promise<void> {
+    if (typeof this.prisma.systemOperationEvent?.create !== 'function') return;
+    await this.prisma.systemOperationEvent
+      .create({
+        data: {
+          category: 'INTEGRATION',
+          operationName,
+          status: 'FAILED',
+          sanitizedMessage: message.slice(0, 300),
+          metadata: { sessionId },
+          requestId,
+        },
+      })
+      .catch(() => {});
+  }
+
+  private sanitizeSessionForAdmin<T extends { zoomMeetingId?: string | null; zoomStartUrl?: string | null; zoomPasscode?: string | null }>(
+    session: T,
+  ): Omit<T, 'zoomStartUrl' | 'zoomPasscode'> & { hasZoomMeeting: boolean; hasStartUrl: boolean } {
+    const hasStartUrl = Boolean(session.zoomStartUrl);
+    const hasZoomMeeting = Boolean(session.zoomMeetingId);
+    const copy = { ...session } as Record<string, unknown>;
+    delete copy['zoomStartUrl'];
+    delete copy['zoomPasscode'];
+    return {
+      ...(copy as Omit<T, 'zoomStartUrl' | 'zoomPasscode'>),
+      hasZoomMeeting,
+      hasStartUrl,
+    };
+  }
+
+  private sanitizeBookingForAdmin<T extends { zoomStartUrl?: string | null }>(
+    booking: T,
+  ): Omit<T, 'zoomStartUrl'> {
+    const copy = { ...booking } as Record<string, unknown>;
+    delete copy['zoomStartUrl'];
+    return copy as Omit<T, 'zoomStartUrl'>;
+  }
+
+  async listLiveSessions(query: AdminLiveSessionsQueryDto) {
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;
+    const now = new Date();
+    const where: Prisma.LiveSessionWhereInput = {};
+
+    if (query.sessionStatus) {
+      where.sessionStatus = query.sessionStatus;
+    } else if (query.filter === 'upcoming') {
+      where.sessionStatus = { in: ['SCHEDULED', 'LIVE'] };
+      where.endAt = { gte: now };
+    } else if (query.filter === 'completed') {
+      where.OR = [
+        { sessionStatus: 'COMPLETED' },
+        { sessionStatus: 'SCHEDULED', endAt: { lt: now } },
+      ];
+    } else if (query.filter === 'cancelled') {
+      where.sessionStatus = 'CANCELLED';
+    }
+
+    if (query.search) {
+      where.AND = [
+        {
+          OR: [
+            { title: { contains: query.search, mode: 'insensitive' } },
+            { description: { contains: query.search, mode: 'insensitive' } },
+            { instructorName: { contains: query.search, mode: 'insensitive' } },
+          ],
+        },
+      ];
+    }
+
     const [items, total] = await Promise.all([
       this.prisma.liveSession.findMany({
-        orderBy: [{ startAt: 'desc' }, { id: 'asc' }],
+        where,
+        orderBy: [{ startAt: query.filter === 'completed' || query.filter === 'cancelled' ? 'desc' : 'asc' }, { id: 'asc' }],
         skip: (page - 1) * pageSize,
         take: pageSize,
         select: {
@@ -235,9 +360,11 @@ export class AdminOperationsService {
           title: true,
           slug: true,
           description: true,
+          thumbnailReference: true,
           instructorName: true,
           startAt: true,
           endAt: true,
+          timezone: true,
           durationMinutes: true,
           capacity: true,
           accessType: true,
@@ -247,18 +374,32 @@ export class AdminOperationsService {
           courseId: true,
           priceMinor: true,
           currency: true,
+          zoomMeetingId: true,
+          zoomJoinUrl: true,
+          zoomMeetingStatus: true,
+          zoomSyncError: true,
+          zoomLastSyncedAt: true,
+          zoomStartUrl: true,
+          cancelledAt: true,
+          cancellationReason: true,
+          course: { select: { id: true, title: true } },
           _count: {
-            select: { registrations: { where: { status: 'REGISTERED' } } },
+            select: {
+              registrations: { where: { status: 'REGISTERED' } },
+              eligibleParticipants: true,
+            },
           },
         },
       }),
-      this.prisma.liveSession.count(),
+      this.prisma.liveSession.count({ where }),
     ]);
 
     return {
-      items: items.map((s) => ({
-        ...s,
-        registeredCount: s._count.registrations,
+      zoomStatus: this.zoom.getConfigInspection(),
+      items: items.map(({ _count, ...s }) => ({
+        ...this.sanitizeSessionForAdmin(s),
+        registeredCount: _count.registrations,
+        eligibleParticipantsCount: _count.eligibleParticipants,
       })),
       total,
       page,
@@ -266,14 +407,47 @@ export class AdminOperationsService {
     };
   }
 
+  async getLiveSessionDetail(id: string) {
+    const session = await this.prisma.liveSession.findUnique({
+      where: { id },
+      include: {
+        course: { select: { id: true, title: true } },
+        eligibleParticipants: {
+          include: {
+            user: { select: { id: true, phone: true, profile: { select: { name: true } } } },
+          },
+        },
+        _count: {
+          select: { registrations: { where: { status: 'REGISTERED' } } },
+        },
+      },
+    });
+    if (!session) throw new NotFoundException('Live session not found');
+
+    const { _count, eligibleParticipants, ...safe } = session;
+    return {
+      ...this.sanitizeSessionForAdmin(safe),
+      registeredCount: _count.registrations,
+      eligibleParticipants: eligibleParticipants.map((p) => ({
+        userId: p.userId,
+        name: p.user.profile?.name ?? 'User',
+        phoneMasked: maskPhone(p.user.phone),
+        grantedAt: p.createdAt,
+      })),
+    };
+  }
+
   async createLiveSession(actor: User, dto: AdminCreateLiveSessionDto, requestId: string) {
     const startAt = new Date(dto.startAt);
     if (isNaN(startAt.getTime())) throw new BadRequestException('Invalid startAt timestamp');
-    const existing = await this.prisma.liveSession.findUnique({ where: { slug: dto.slug } });
+    const timezone = this.validateTimezone(dto.timezone);
+    const slug = this.buildSlug(dto.title, dto.slug);
+
+    const existing = await this.prisma.liveSession.findUnique({ where: { slug } });
     if (existing) throw new ConflictException('Live session slug already exists');
 
-    if (dto.mediaProvider === 'zoom' && !this.isZoomConfigured()) {
-      throw new ServiceUnavailableException('Zoom integration credentials are not configured');
+    if (dto.accessType === 'ENROLLMENT_RESTRICTED' && !dto.courseId) {
+      throw new BadRequestException('courseId is required for ENROLLMENT_RESTRICTED sessions');
     }
 
     if (dto.courseId) {
@@ -281,40 +455,111 @@ export class AdminOperationsService {
       if (!course) throw new NotFoundException('Linked course not found');
     }
 
-    const endAt = new Date(startAt.getTime() + dto.durationMinutes * 60_000);
-    const created = await this.prisma.liveSession.create({
-      data: {
-        title: dto.title.trim(),
-        slug: dto.slug.trim(),
-        description: dto.description.trim(),
-        instructorName: dto.instructorName.trim(),
+    const participantIds = dto.eligibleUserIds
+      ? await this.verifyParticipantUsersExist(dto.eligibleUserIds)
+      : [];
+
+    const wantsZoomMeeting =
+      dto.createZoomMeeting === true ||
+      (dto.mediaProvider === 'zoom' && dto.createZoomMeeting !== false);
+
+    let zoomMeeting: Awaited<ReturnType<ZoomService['createMeeting']>> | null = null;
+    if (wantsZoomMeeting) {
+      zoomMeeting = await this.zoom.createMeeting({
+        topic: dto.title.trim(),
         startAt,
-        endAt,
         durationMinutes: dto.durationMinutes,
-        capacity: dto.capacity,
-        accessType: dto.accessType,
-        courseId: dto.courseId ?? null,
-        priceMinor: dto.priceMinor ?? 0,
-        publicationStatus: dto.publicationStatus ?? 'DRAFT',
-        mediaProvider: dto.mediaProvider ?? null,
-      },
+        timezone,
+        agenda: dto.description.trim(),
+      });
+    }
+
+    const endAt = new Date(startAt.getTime() + dto.durationMinutes * 60_000);
+    const now = new Date();
+
+    const created = await this.prisma.$transaction(async (tx) => {
+      const session = await tx.liveSession.create({
+        data: {
+          title: dto.title.trim(),
+          slug,
+          description: dto.description.trim(),
+          thumbnailReference: dto.thumbnailReference?.trim() || null,
+          instructorName: dto.instructorName?.trim() || 'Dr. Venktesh',
+          startAt,
+          endAt,
+          timezone,
+          durationMinutes: dto.durationMinutes,
+          capacity: dto.capacity,
+          accessType: dto.accessType,
+          courseId: dto.courseId ?? null,
+          priceMinor: dto.priceMinor ?? 0,
+          publicationStatus: dto.publicationStatus ?? 'DRAFT',
+          mediaProvider: wantsZoomMeeting ? 'zoom' : (dto.mediaProvider ?? null),
+          ...(zoomMeeting
+            ? {
+                zoomMeetingId: zoomMeeting.id,
+                zoomMeetingUuid: zoomMeeting.uuid ?? null,
+                zoomHostUserId: zoomMeeting.hostId ?? null,
+                zoomJoinUrl: zoomMeeting.joinUrl,
+                zoomStartUrl: zoomMeeting.startUrl ?? null,
+                zoomPasscode: zoomMeeting.password ?? null,
+                zoomMeetingStatus: 'CREATED',
+                zoomLastSyncedAt: now,
+              }
+            : {}),
+        },
+      });
+
+      if (participantIds.length > 0) {
+        await tx.liveSessionParticipant.createMany({
+          data: participantIds.map((userId) => ({
+            sessionId: session.id,
+            userId,
+            grantedByUserId: actor.id,
+          })),
+          skipDuplicates: true,
+        });
+      }
+
+      if (session.publicationStatus === 'PUBLISHED') {
+        await this.notifications.prepareLiveSessionAnnouncement(
+          {
+            id: session.id,
+            title: session.title,
+            startAt: session.startAt,
+            timezone: session.timezone,
+            accessType: session.accessType,
+          },
+          tx,
+        );
+      }
+
+      await this.audit.record(
+        {
+          actorUserId: actor.id,
+          actorRole: actor.role,
+          actionType: 'LIVE_SESSION_CREATE',
+          targetResource: 'live_session',
+          targetId: session.id,
+          updatedValues: {
+            title: session.title,
+            startAt: session.startAt,
+            timezone: session.timezone,
+            publicationStatus: session.publicationStatus,
+            accessType: session.accessType,
+            zoomMeetingId: session.zoomMeetingId,
+            eligibleParticipantsCount: participantIds.length,
+          },
+          result: 'SUCCESS',
+          requestId,
+        },
+        tx,
+      );
+
+      return session;
     });
 
-    await this.audit.record({
-      actorUserId: actor.id,
-      actorRole: actor.role,
-      actionType: 'LIVE_SESSION_CREATE',
-      targetResource: 'live_session',
-      targetId: created.id,
-      updatedValues: {
-        title: created.title,
-        startAt: created.startAt,
-        publicationStatus: created.publicationStatus,
-      },
-      result: 'SUCCESS',
-      requestId,
-    });
-    return created;
+    return this.sanitizeSessionForAdmin(created);
   }
 
   async updateLiveSession(
@@ -326,46 +571,597 @@ export class AdminOperationsService {
     const existing = await this.prisma.liveSession.findUnique({ where: { id } });
     if (!existing) throw new NotFoundException('Live session not found');
 
+    if (existing.sessionStatus === 'CANCELLED' && dto.sessionStatus !== 'SCHEDULED') {
+      throw new BadRequestException('Cancelled live sessions cannot be edited');
+    }
+
     const startAt = dto.startAt ? new Date(dto.startAt) : existing.startAt;
     if (isNaN(startAt.getTime())) throw new BadRequestException('Invalid startAt timestamp');
+    const timezone = dto.timezone ? this.validateTimezone(dto.timezone) : existing.timezone;
     const durationMinutes = dto.durationMinutes ?? existing.durationMinutes;
     const endAt = new Date(startAt.getTime() + durationMinutes * 60_000);
+
+    const nextAccessType = dto.accessType ?? existing.accessType;
+    const nextCourseId = dto.courseId !== undefined ? dto.courseId : existing.courseId;
+    if (nextAccessType === 'ENROLLMENT_RESTRICTED' && !nextCourseId) {
+      throw new BadRequestException('courseId is required for ENROLLMENT_RESTRICTED sessions');
+    }
+    if (dto.courseId) {
+      const course = await this.prisma.course.findUnique({ where: { id: dto.courseId } });
+      if (!course) throw new NotFoundException('Linked course not found');
+    }
+
+    const participantIds = dto.eligibleUserIds !== undefined
+      ? await this.verifyParticipantUsersExist(dto.eligibleUserIds)
+      : undefined;
+
+    const scheduleOrMetaChanged =
+      dto.title !== undefined ||
+      dto.description !== undefined ||
+      dto.startAt !== undefined ||
+      dto.durationMinutes !== undefined ||
+      dto.timezone !== undefined;
+
+    let syncedZoom: Awaited<ReturnType<ZoomService['updateMeeting']>> | null = null;
+    if (existing.zoomMeetingId && scheduleOrMetaChanged && this.zoom.isEnabled()) {
+      try {
+        syncedZoom = await this.zoom.updateMeeting(existing.zoomMeetingId, {
+          ...(dto.title !== undefined ? { topic: dto.title.trim() } : {}),
+          ...(dto.description !== undefined ? { agenda: dto.description.trim() } : {}),
+          ...(dto.startAt !== undefined ? { startAt } : {}),
+          ...(dto.durationMinutes !== undefined ? { durationMinutes } : {}),
+          ...(dto.timezone !== undefined ? { timezone } : {}),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.slice(0, 300) : 'Failed to update Zoom meeting';
+        await this.prisma.liveSession.update({
+          where: { id },
+          data: { zoomSyncError: msg, zoomLastSyncedAt: new Date() },
+        });
+        await this.recordZoomIntegrationFailure('ZOOM_MEETING_UPDATE', id, msg, requestId);
+        throw new ServiceUnavailableException(msg);
+      }
+    }
+
+    const now = new Date();
+    const startChanged = startAt.getTime() !== existing.startAt.getTime();
+    const newlyPublished =
+      existing.publicationStatus !== 'PUBLISHED' && dto.publicationStatus === 'PUBLISHED';
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const next = await tx.liveSession.update({
+        where: { id },
+        data: {
+          ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
+          ...(dto.description !== undefined ? { description: dto.description.trim() } : {}),
+          ...(dto.thumbnailReference !== undefined
+            ? { thumbnailReference: dto.thumbnailReference?.trim() || null }
+            : {}),
+          ...(dto.instructorName !== undefined ? { instructorName: dto.instructorName.trim() } : {}),
+          startAt,
+          endAt,
+          timezone,
+          durationMinutes,
+          ...(dto.capacity !== undefined ? { capacity: dto.capacity } : {}),
+          ...(dto.accessType !== undefined ? { accessType: dto.accessType } : {}),
+          ...(dto.courseId !== undefined ? { courseId: dto.courseId } : {}),
+          ...(dto.sessionStatus !== undefined ? { sessionStatus: dto.sessionStatus } : {}),
+          ...(dto.publicationStatus !== undefined ? { publicationStatus: dto.publicationStatus } : {}),
+          ...(dto.priceMinor !== undefined ? { priceMinor: dto.priceMinor } : {}),
+          ...(syncedZoom
+            ? {
+                zoomJoinUrl: syncedZoom.joinUrl,
+                ...(syncedZoom.startUrl ? { zoomStartUrl: syncedZoom.startUrl } : {}),
+                zoomSyncError: null,
+                zoomLastSyncedAt: now,
+              }
+            : {}),
+        },
+      });
+
+      if (participantIds !== undefined) {
+        await tx.liveSessionParticipant.deleteMany({ where: { sessionId: id } });
+        if (participantIds.length > 0) {
+          await tx.liveSessionParticipant.createMany({
+            data: participantIds.map((userId) => ({
+              sessionId: id,
+              userId,
+              grantedByUserId: actor.id,
+            })),
+            skipDuplicates: true,
+          });
+        }
+      }
+
+      if (startChanged) {
+        const reminderInstant = new Date(startAt.getTime() - 60 * 60 * 1000);
+        if (reminderInstant > now) {
+          await tx.reminderPreference.updateMany({
+            where: { entityType: 'LIVE_SESSION', entityId: id, status: 'PENDING' },
+            data: { scheduledFor: reminderInstant },
+          });
+        }
+        await this.notifications.prepareLiveSessionRescheduled(
+          {
+            id,
+            title: next.title,
+            previousStartAt: existing.startAt,
+            newStartAt: startAt,
+            timezone: next.timezone,
+          },
+          tx,
+        );
+      }
+
+      if (newlyPublished) {
+        await this.notifications.prepareLiveSessionAnnouncement(
+          {
+            id,
+            title: next.title,
+            startAt: next.startAt,
+            timezone: next.timezone,
+            accessType: next.accessType,
+          },
+          tx,
+        );
+      }
+
+      await this.audit.record(
+        {
+          actorUserId: actor.id,
+          actorRole: actor.role,
+          actionType: startChanged ? 'LIVE_SESSION_RESCHEDULE' : 'LIVE_SESSION_UPDATE',
+          targetResource: 'live_session',
+          targetId: id,
+          previousValues: {
+            startAt: existing.startAt,
+            durationMinutes: existing.durationMinutes,
+            sessionStatus: existing.sessionStatus,
+            publicationStatus: existing.publicationStatus,
+          },
+          updatedValues: {
+            startAt: next.startAt,
+            durationMinutes: next.durationMinutes,
+            sessionStatus: next.sessionStatus,
+            publicationStatus: next.publicationStatus,
+          },
+          result: 'SUCCESS',
+          requestId,
+        },
+        tx,
+      );
+
+      return next;
+    });
+
+    return this.sanitizeSessionForAdmin(updated);
+  }
+
+  async cancelLiveSession(
+    actor: User,
+    id: string,
+    dto: AdminCancelLiveSessionDto,
+    requestId: string,
+  ) {
+    const existing = await this.prisma.liveSession.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('Live session not found');
+
+    if (existing.sessionStatus === 'CANCELLED') {
+      return this.sanitizeSessionForAdmin(existing);
+    }
+
+    if (existing.sessionStatus === 'COMPLETED') {
+      throw new BadRequestException('Completed sessions cannot be cancelled');
+    }
+
+    if (existing.zoomMeetingId && this.zoom.isEnabled()) {
+      try {
+        await this.zoom.cancelMeeting(existing.zoomMeetingId);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.slice(0, 300) : 'Failed to cancel Zoom meeting';
+        await this.prisma.liveSession.update({
+          where: { id },
+          data: { zoomSyncError: msg, zoomLastSyncedAt: new Date() },
+        });
+        await this.recordZoomIntegrationFailure('ZOOM_MEETING_CANCEL', id, msg, requestId);
+        throw new ServiceUnavailableException(msg);
+      }
+    }
+
+    const now = new Date();
+    const reason = dto.reason?.trim() || 'Cancelled by administrator';
+
+    const cancelled = await this.prisma.$transaction(async (tx) => {
+      const next = await tx.liveSession.update({
+        where: { id },
+        data: {
+          sessionStatus: 'CANCELLED',
+          cancelledAt: now,
+          cancellationReason: reason,
+          ...(existing.zoomMeetingId
+            ? { zoomMeetingStatus: 'CANCELLED', zoomSyncError: null, zoomLastSyncedAt: now }
+            : {}),
+        },
+      });
+
+      await tx.reminderPreference.updateMany({
+        where: { entityType: 'LIVE_SESSION', entityId: id, status: 'PENDING' },
+        data: { status: 'CANCELLED' },
+      });
+
+      await this.notifications.prepareLiveSessionCancelled(
+        { id, title: existing.title, reason },
+        tx,
+      );
+
+      await this.audit.record(
+        {
+          actorUserId: actor.id,
+          actorRole: actor.role,
+          actionType: 'LIVE_SESSION_CANCEL',
+          targetResource: 'live_session',
+          targetId: id,
+          previousValues: { sessionStatus: existing.sessionStatus },
+          updatedValues: { sessionStatus: 'CANCELLED', reason },
+          result: 'SUCCESS',
+          requestId,
+        },
+        tx,
+      );
+
+      return next;
+    });
+
+    return this.sanitizeSessionForAdmin(cancelled);
+  }
+
+  async createZoomMeetingForSession(actor: User, id: string, requestId: string) {
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('zoom_meeting_create_' || ${id}))`;
+      const existing = await tx.liveSession.findUnique({ where: { id } });
+      if (!existing) throw new NotFoundException('Live session not found');
+      if (existing.sessionStatus === 'CANCELLED' || existing.sessionStatus === 'COMPLETED') {
+        throw new BadRequestException('Cannot create a Zoom meeting for a cancelled or completed session');
+      }
+      if (existing.zoomMeetingId) {
+        throw new ConflictException('A Zoom meeting is already linked to this live session');
+      }
+
+      let meeting: Awaited<ReturnType<ZoomService['createMeeting']>>;
+      try {
+        meeting = await this.zoom.createMeeting({
+          topic: existing.title,
+          startAt: existing.startAt,
+          durationMinutes: existing.durationMinutes,
+          timezone: existing.timezone,
+          agenda: existing.description,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.slice(0, 300) : 'Failed to create Zoom meeting';
+        await tx.liveSession.update({
+          where: { id },
+          data: { zoomSyncError: msg, zoomLastSyncedAt: new Date() },
+        });
+        await this.recordZoomIntegrationFailure('ZOOM_MEETING_CREATE', id, msg, requestId);
+        throw err;
+      }
+
+      const updated = await tx.liveSession.update({
+        where: { id },
+        data: {
+          mediaProvider: 'zoom',
+          zoomMeetingId: meeting.id,
+          zoomMeetingUuid: meeting.uuid ?? null,
+          zoomHostUserId: meeting.hostId ?? null,
+          zoomJoinUrl: meeting.joinUrl,
+          zoomStartUrl: meeting.startUrl ?? null,
+          zoomPasscode: meeting.password ?? null,
+          zoomMeetingStatus: 'CREATED',
+          zoomSyncError: null,
+          zoomLastSyncedAt: new Date(),
+        },
+      });
+
+      await this.audit.record(
+        {
+          actorUserId: actor.id,
+          actorRole: actor.role,
+          actionType: 'LIVE_SESSION_ZOOM_CREATE',
+          targetResource: 'live_session',
+          targetId: id,
+          updatedValues: { zoomMeetingId: meeting.id, zoomMeetingStatus: 'CREATED' },
+          result: 'SUCCESS',
+          requestId,
+        },
+        tx,
+      );
+
+      return this.sanitizeSessionForAdmin(updated);
+    });
+  }
+
+  async syncZoomMeetingForSession(actor: User, id: string, requestId: string) {
+    const existing = await this.prisma.liveSession.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('Live session not found');
+    if (!existing.zoomMeetingId) {
+      throw new BadRequestException('Live session does not have a linked Zoom meeting');
+    }
+
+    let remote: Awaited<ReturnType<ZoomService['getMeeting']>>;
+    try {
+      remote = await this.zoom.getMeeting(existing.zoomMeetingId);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.slice(0, 300) : 'Zoom sync failed';
+      await this.prisma.liveSession.update({
+        where: { id },
+        data: { zoomSyncError: msg, zoomLastSyncedAt: new Date() },
+      });
+      await this.recordZoomIntegrationFailure('ZOOM_MEETING_SYNC', id, msg, requestId);
+      throw err;
+    }
+
+    const mappedStatus =
+      remote.status === 'started'
+        ? 'LIVE'
+        : remote.status === 'finished'
+          ? 'COMPLETED'
+          : existing.sessionStatus;
 
     const updated = await this.prisma.liveSession.update({
       where: { id },
       data: {
-        ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
-        ...(dto.description !== undefined ? { description: dto.description.trim() } : {}),
-        ...(dto.instructorName !== undefined ? { instructorName: dto.instructorName.trim() } : {}),
-        startAt,
-        endAt,
-        durationMinutes,
-        ...(dto.capacity !== undefined ? { capacity: dto.capacity } : {}),
-        ...(dto.accessType !== undefined ? { accessType: dto.accessType } : {}),
-        ...(dto.sessionStatus !== undefined ? { sessionStatus: dto.sessionStatus } : {}),
-        ...(dto.publicationStatus !== undefined ? { publicationStatus: dto.publicationStatus } : {}),
-        ...(dto.priceMinor !== undefined ? { priceMinor: dto.priceMinor } : {}),
+        zoomMeetingUuid: remote.uuid ?? existing.zoomMeetingUuid,
+        zoomJoinUrl: remote.joinUrl,
+        ...(remote.startUrl ? { zoomStartUrl: remote.startUrl } : {}),
+        zoomMeetingStatus: remote.status ? remote.status.toUpperCase() : existing.zoomMeetingStatus,
+        sessionStatus: existing.sessionStatus === 'CANCELLED' ? 'CANCELLED' : mappedStatus,
+        zoomSyncError: null,
+        zoomLastSyncedAt: new Date(),
       },
     });
 
     await this.audit.record({
       actorUserId: actor.id,
       actorRole: actor.role,
-      actionType: 'LIVE_SESSION_UPDATE',
+      actionType: 'LIVE_SESSION_ZOOM_SYNC',
       targetResource: 'live_session',
       targetId: id,
-      previousValues: {
-        sessionStatus: existing.sessionStatus,
-        publicationStatus: existing.publicationStatus,
-      },
       updatedValues: {
+        zoomMeetingId: updated.zoomMeetingId,
+        zoomMeetingStatus: updated.zoomMeetingStatus,
         sessionStatus: updated.sessionStatus,
-        publicationStatus: updated.publicationStatus,
       },
       result: 'SUCCESS',
       requestId,
     });
-    return updated;
+
+    return this.sanitizeSessionForAdmin(updated);
+  }
+
+  async startLiveSessionAsHost(actor: User, id: string, requestId: string) {
+    const existing = await this.prisma.liveSession.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('Live session not found');
+    if (existing.sessionStatus === 'CANCELLED' || existing.sessionStatus === 'COMPLETED') {
+      throw new BadRequestException('Cannot start a cancelled or completed session');
+    }
+    if (!existing.zoomMeetingId) {
+      throw new BadRequestException('No Zoom meeting is linked to this session yet');
+    }
+
+    // Refresh meeting from Zoom API so the host receives a fresh, unexpired start_url (zak token).
+    const remote = await this.zoom.getMeeting(existing.zoomMeetingId);
+    const startUrl = remote.startUrl ?? existing.zoomStartUrl;
+    if (!startUrl) {
+      throw new ServiceUnavailableException('Zoom did not provide a host start URL for this meeting');
+    }
+
+    const updated = await this.prisma.liveSession.update({
+      where: { id },
+      data: {
+        zoomJoinUrl: remote.joinUrl,
+        zoomStartUrl: startUrl,
+        zoomMeetingStatus: 'STARTED',
+        sessionStatus: existing.sessionStatus === 'SCHEDULED' ? 'LIVE' : existing.sessionStatus,
+        zoomSyncError: null,
+        zoomLastSyncedAt: new Date(),
+      },
+    });
+
+    await this.audit.record({
+      actorUserId: actor.id,
+      actorRole: actor.role,
+      actionType: 'LIVE_SESSION_HOST_START',
+      targetResource: 'live_session',
+      targetId: id,
+      updatedValues: {
+        zoomMeetingId: updated.zoomMeetingId,
+        sessionStatus: updated.sessionStatus,
+      },
+      result: 'SUCCESS',
+      requestId,
+    });
+
+    return {
+      sessionId: updated.id,
+      zoomMeetingId: updated.zoomMeetingId,
+      sessionStatus: updated.sessionStatus,
+      startUrl,
+    };
+  }
+
+  async configureLiveSessionParticipants(
+    actor: User,
+    id: string,
+    dto: AdminConfigureParticipantsDto,
+    requestId: string,
+  ) {
+    const existing = await this.prisma.liveSession.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('Live session not found');
+
+    const nextAccessType = dto.accessType ?? existing.accessType;
+    const nextCourseId = dto.courseId !== undefined ? dto.courseId : existing.courseId;
+    if (nextAccessType === 'ENROLLMENT_RESTRICTED' && !nextCourseId) {
+      throw new BadRequestException('courseId is required for ENROLLMENT_RESTRICTED sessions');
+    }
+    if (dto.courseId) {
+      const course = await this.prisma.course.findUnique({ where: { id: dto.courseId } });
+      if (!course) throw new NotFoundException('Linked course not found');
+    }
+
+    const participantIds = await this.verifyParticipantUsersExist(dto.userIds);
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.liveSession.update({
+        where: { id },
+        data: {
+          accessType: nextAccessType,
+          courseId: nextCourseId,
+        },
+      });
+      await tx.liveSessionParticipant.deleteMany({ where: { sessionId: id } });
+      if (participantIds.length > 0) {
+        await tx.liveSessionParticipant.createMany({
+          data: participantIds.map((userId) => ({
+            sessionId: id,
+            userId,
+            grantedByUserId: actor.id,
+          })),
+          skipDuplicates: true,
+        });
+      }
+
+      await this.audit.record(
+        {
+          actorUserId: actor.id,
+          actorRole: actor.role,
+          actionType: 'LIVE_SESSION_PARTICIPANTS_UPDATE',
+          targetResource: 'live_session',
+          targetId: id,
+          updatedValues: {
+            accessType: nextAccessType,
+            courseId: nextCourseId,
+            participantCount: participantIds.length,
+          },
+          result: 'SUCCESS',
+          requestId,
+        },
+        tx,
+      );
+    });
+
+    return this.getLiveSessionDetail(id);
+  }
+
+  async listZoomMeetings(query: AdminZoomMeetingsQueryDto) {
+    const result = await this.zoom.listMeetings({
+      type: query.type,
+      pageSize: query.pageSize,
+      nextPageToken: query.nextPageToken,
+    });
+    return {
+      items: result.meetings.map((m) => {
+        const copy = { ...m } as Record<string, unknown>;
+        delete copy['startUrl'];
+        delete copy['password'];
+        return copy;
+      }),
+      nextPageToken: result.nextPageToken,
+    };
+  }
+
+  async createZoomMeetingForBooking(actor: User, bookingId: string, requestId: string) {
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+      include: { service: true },
+    });
+    if (!booking) throw new NotFoundException('Booking not found');
+    if (booking.status !== 'CONFIRMED') {
+      throw new BadRequestException('Zoom meetings can only be created for confirmed bookings');
+    }
+    if (booking.zoomMeetingId) {
+      throw new ConflictException('A Zoom meeting is already linked to this booking');
+    }
+
+    const durationMinutes = Math.max(
+      5,
+      Math.round((booking.endAt.getTime() - booking.startAt.getTime()) / 60_000),
+    );
+    const meeting = await this.zoom.createMeeting({
+      topic: `Consultation: ${booking.service.title}`,
+      startAt: booking.startAt,
+      durationMinutes,
+      timezone: 'Asia/Kolkata',
+    });
+
+    const updated = await this.prisma.booking.update({
+      where: { id: bookingId },
+      data: {
+        zoomMeetingId: meeting.id,
+        zoomMeetingUuid: meeting.uuid ?? null,
+        zoomJoinUrl: meeting.joinUrl,
+        zoomStartUrl: meeting.startUrl ?? null,
+        zoomMeetingStatus: 'CREATED',
+        zoomSyncError: null,
+        zoomLastSyncedAt: new Date(),
+      },
+    });
+
+    await this.audit.record({
+      actorUserId: actor.id,
+      actorRole: actor.role,
+      actionType: 'BOOKING_ZOOM_CREATE',
+      targetResource: 'booking',
+      targetId: bookingId,
+      updatedValues: { zoomMeetingId: meeting.id },
+      result: 'SUCCESS',
+      requestId,
+    });
+
+    return this.sanitizeBookingForAdmin(updated);
+  }
+
+  async startBookingMeetingAsHost(actor: User, bookingId: string, requestId: string) {
+    const booking = await this.prisma.booking.findUnique({ where: { id: bookingId } });
+    if (!booking) throw new NotFoundException('Booking not found');
+    if (booking.status !== 'CONFIRMED') {
+      throw new BadRequestException('Only confirmed bookings can be started');
+    }
+    if (!booking.zoomMeetingId) {
+      throw new BadRequestException('No Zoom meeting is linked to this booking');
+    }
+    const remote = await this.zoom.getMeeting(booking.zoomMeetingId);
+    const startUrl = remote.startUrl ?? booking.zoomStartUrl;
+    if (!startUrl) {
+      throw new ServiceUnavailableException('Zoom did not return a host start URL');
+    }
+
+    await this.prisma.booking.update({
+      where: { id: bookingId },
+      data: {
+        zoomJoinUrl: remote.joinUrl,
+        zoomStartUrl: startUrl,
+        zoomMeetingStatus: 'STARTED',
+        zoomSyncError: null,
+        zoomLastSyncedAt: new Date(),
+      },
+    });
+
+    await this.audit.record({
+      actorUserId: actor.id,
+      actorRole: actor.role,
+      actionType: 'BOOKING_HOST_START',
+      targetResource: 'booking',
+      targetId: bookingId,
+      updatedValues: { zoomMeetingId: booking.zoomMeetingId },
+      result: 'SUCCESS',
+      requestId,
+    });
+
+    return {
+      bookingId,
+      zoomMeetingId: booking.zoomMeetingId,
+      startUrl,
+    };
   }
 
   async listEnrollments(query: AdminPageQueryDto) {

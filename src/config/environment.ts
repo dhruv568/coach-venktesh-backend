@@ -57,7 +57,8 @@ export function validateEnvironment(input: Record<string, unknown>): Environment
     'MUX_ENABLED', 'MUX_TOKEN_ID', 'MUX_TOKEN_SECRET', 'MUX_ENVIRONMENT_ID',
     'MUX_SIGNING_KEY_ID', 'MUX_SIGNING_PRIVATE_KEY', 'MUX_WEBHOOK_SECRET',
     'FIREBASE_PROJECT_ID', 'FIREBASE_CLIENT_EMAIL', 'FIREBASE_PRIVATE_KEY',
-    'ZOOM_ACCOUNT_ID', 'ZOOM_CLIENT_ID', 'ZOOM_CLIENT_SECRET',
+    'ZOOM_ENABLED', 'ZOOM_ACCOUNT_ID', 'ZOOM_CLIENT_ID', 'ZOOM_CLIENT_SECRET',
+    'ZOOM_HOST_USER_ID', 'ZOOM_WEBHOOK_SECRET',
   ]) {
     if (typeof input[key] === 'string') Object.assign(env, { [key]: input[key] });
   }
