@@ -9,6 +9,9 @@ import { CoursesModule } from './courses/courses.module.js';
 import { BookingsModule } from './bookings/bookings.module.js';
 import { LiveModule } from './live/live.module.js';
 import { ScheduleModule } from './schedule/schedule.module.js';
+import { RemoteConfigModule } from './remote-config/remote-config.module.js';
+import { AdminModule } from './admin/admin.module.js';
+import { MuxModule } from './mux/mux.module.js';
 
 @Module({
   imports: [
@@ -18,6 +21,8 @@ import { ScheduleModule } from './schedule/schedule.module.js';
       ignoreEnvFile: process.env['NODE_ENV'] === 'test' || process.env['NODE_ENV'] === 'production',
       validate: validateEnvironment,
     }),
+    MuxModule,
+    RemoteConfigModule,
     PaymentsModule, CoursesModule,
     BookingsModule,
     LiveModule,
@@ -25,6 +30,7 @@ import { ScheduleModule } from './schedule/schedule.module.js';
     HealthModule,
     AuthModule,
     ProfileModule,
+    AdminModule,
   ],
 })
 export class AppModule {}

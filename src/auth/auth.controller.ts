@@ -29,7 +29,34 @@ export class AuthController {
       valid: true,
       sessionId: request.session.id,
       expiresAt: request.session.expiresAt,
+      createdAt: request.session.createdAt,
+      lastReverifiedAt: request.session.lastReverifiedAt ?? request.session.createdAt,
+      role: request.user.role,
     };
+  }
+
+  @Get('me')
+  @UseGuards(AuthGuard)
+  async getMe(@CurrentUser() user: User & { profile: UserProfile | null }) {
+    return this.authService.getMe(user);
+  }
+
+  @Post('step-up/request-otp')
+  @UseGuards(AuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async requestStepUpOtp(@CurrentUser() user: User & { profile: UserProfile | null }) {
+    return this.authService.requestStepUpOtp(user);
+  }
+
+  @Post('step-up/verify-otp')
+  @UseGuards(AuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async verifyStepUpOtp(
+    @CurrentUser() user: User & { profile: UserProfile | null },
+    @Req() request: AuthenticatedRequest,
+    @Body() dto: VerifyOtpDto,
+  ) {
+    return this.authService.verifyStepUpOtp(user, request.session.id, dto);
   }
 
   @Post('logout')

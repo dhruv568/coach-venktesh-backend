@@ -202,7 +202,9 @@ test('database uniqueness, foreign keys, nonnegative checks and runtime catalogu
   await assert.rejects(runtime.enrollment.create({ data: { userId: ids.userA, courseId: randomUUID(), accessSource: 'FREE' } }));
   await assert.rejects(owner.course.update({ where: { id: ids.free }, data: { priceMinor: -1 } }));
   await assert.rejects(owner.lesson.update({ where: { id: ids.first }, data: { durationSeconds: -1 } }));
-  await assert.rejects(runtime.course.update({ where: { id: ids.free }, data: { priceMinor: 0 } }));
+  await assert.rejects(runtime.course.delete({ where: { id: ids.free } }));
+  await assert.rejects(runtime.adminAuditLog.updateMany({ data: { actionType: 'TAMPERED' } }));
+  await assert.rejects(runtime.adminAuditLog.deleteMany({}));
 });
 test('B2 OTP concurrency consumes only once and caps concurrent incorrect attempts', async () => {
   const otp = new OtpService(runtime, new ConfigService({ NODE_ENV: 'test' }));

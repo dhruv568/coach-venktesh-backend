@@ -1,7 +1,11 @@
-import { Controller, Get, Param, ParseUUIDPipe, Query } from '@nestjs/common';
+import { Controller, Get, Param, ParseUUIDPipe, Query, UseGuards } from '@nestjs/common';
 import { CatalogueService } from './catalogue.service.js';
 import { CatalogueQuery, PageQuery } from './course.dto.js';
+import { FeatureFlagGuard, RequireFeature } from '../remote-config/feature-flag.guard.js';
+
 @Controller()
+@UseGuards(FeatureFlagGuard)
+@RequireFeature('courses_enabled')
 export class CatalogueController {
   constructor(private readonly catalogue: CatalogueService) {}
   @Get('categories') categories(@Query() query: PageQuery) { return this.catalogue.categories(query); }

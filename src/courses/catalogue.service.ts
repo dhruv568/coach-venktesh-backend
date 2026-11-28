@@ -1,7 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service.js';
 import type { CatalogueQuery, PageQuery } from './course.dto.js';
-import { publicCourse, publicLesson, publishedCourse } from './course.select.js';
+import { publicCourse, publicLesson, publicVisibleCourse } from './course.select.js';
 import type { Prisma } from '../generated/prisma/client.js';
 
 @Injectable()
@@ -16,7 +16,7 @@ export class CatalogueService {
     return { items, total, page: query.page, pageSize: query.pageSize };
   }
   async courses(query: CatalogueQuery) {
-    const where: Prisma.CourseWhereInput = { ...publishedCourse,
+    const where: Prisma.CourseWhereInput = { ...publicVisibleCourse,
       ...(query.categoryId ? { categoryId: query.categoryId } : {}),
       ...(query.difficultyLevel ? { difficultyLevel: query.difficultyLevel } : {}),
       ...(query.search ? { OR: [{ title: { contains: query.search, mode: 'insensitive' } }, { shortDescription: { contains: query.search, mode: 'insensitive' } }] } : {}),
@@ -28,14 +28,14 @@ export class CatalogueService {
     return { items, total, page: query.page, pageSize: query.pageSize };
   }
   async course(id: string) {
-    const course = await this.db.course.findFirst({ where: { id, ...publishedCourse }, select: publicCourse });
+    const course = await this.db.course.findFirst({ where: { id, ...publicVisibleCourse }, select: publicCourse });
     if (!course) throw new NotFoundException();
     return course;
   }
   async lessons(courseId: string, query: PageQuery) {
     // Repeatable snapshot prevents publication changes leaking lesson metadata mid-request.
     return this.db.$transaction(async tx => {
-      if (!await tx.course.findFirst({ where: { id: courseId, ...publishedCourse }, select: { id: true } })) throw new NotFoundException();
+      if (!await tx.course.findFirst({ where: { id: courseId, ...publicVisibleCourse }, select: { id: true } })) throw new NotFoundException();
       const where = { courseId, publicationStatus: 'PUBLISHED' as const };
       const items = await tx.lesson.findMany({ where, select: publicLesson, orderBy: [{ displayOrder: 'asc' }, { id: 'asc' }], skip: (query.page - 1) * query.pageSize, take: query.pageSize });
       return { items, total: await tx.lesson.count({ where }), page: query.page, pageSize: query.pageSize };

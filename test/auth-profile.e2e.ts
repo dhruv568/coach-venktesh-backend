@@ -42,6 +42,7 @@ interface MockSessionData {
   expiresAt: Date;
   revokedAt: Date | null;
   revokedReason: 'LOGOUT' | 'REPLACED' | 'REVOKED' | null;
+  lastReverifiedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -162,7 +163,7 @@ before(async () => {
       },
     },
     session: {
-      create: async ({ data }: { data: { userId: string; tokenHash: string; expiresAt: Date } }) => {
+      create: async ({ data }: { data: { userId: string; tokenHash: string; expiresAt: Date; lastReverifiedAt?: Date } }) => {
         const id = randomUUID();
         const session: MockSessionData = {
           id,
@@ -171,6 +172,7 @@ before(async () => {
           expiresAt: data.expiresAt,
           revokedAt: null,
           revokedReason: null,
+          lastReverifiedAt: data.lastReverifiedAt ?? new Date(),
           createdAt: new Date(),
           updatedAt: new Date(),
         };

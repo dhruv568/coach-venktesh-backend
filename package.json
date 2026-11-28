@@ -19,9 +19,11 @@
     "db:migrate": "prisma migrate deploy",
     "db:status": "prisma migrate status",
     "test:db": "npm run test:compile && node --test .test-dist/test/*.integration.js",
-    "seed:sample": "npm run build && node dist/database/sample-seed.js"
+    "seed:sample": "npm run build && node dist/database/sample-seed.js",
+    "admin:provision": "npm run build && node dist/admin/provision-super-admin.js"
   },
   "dependencies": {
+    "@mux/mux-node": "^15.5.0",
     "@nestjs/common": "12.6.0",
     "@nestjs/config": "12.1.1",
     "@nestjs/core": "12.6.0",

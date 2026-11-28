@@ -53,6 +53,7 @@ export class SessionService {
           userId,
           tokenHash,
           expiresAt,
+          lastReverifiedAt: new Date(),
         },
       });
     }, { timeout: 10000 });
@@ -162,5 +163,12 @@ export class SessionService {
       data: { revokedAt: new Date(), revokedReason: reason },
     });
     return result.count;
+  }
+
+  async markSessionReverified(sessionId: string): Promise<Session> {
+    return this.database.session.update({
+      where: { id: sessionId },
+      data: { lastReverifiedAt: new Date() },
+    });
   }
 }

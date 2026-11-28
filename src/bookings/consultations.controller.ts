@@ -1,10 +1,13 @@
-import { Controller, Get, Param, Query } from '@nestjs/common';
+import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common';
 import { ConsultationsService } from './consultations.service.js';
 import { AvailabilityService } from './availability.service.js';
 import { QueryConsultationsDto } from './dto/query-consultations.dto.js';
 import { QueryAvailabilityDto } from './dto/query-availability.dto.js';
+import { FeatureFlagGuard, RequireFeature } from '../remote-config/feature-flag.guard.js';
 
 @Controller('consultations')
+@UseGuards(FeatureFlagGuard)
+@RequireFeature('bookings_enabled')
 export class ConsultationsController {
   constructor(
     private readonly consultationsService: ConsultationsService,

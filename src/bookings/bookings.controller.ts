@@ -7,9 +7,11 @@ import { QueryBookingsDto } from './dto/query-bookings.dto.js';
 import { AuthGuard } from '../auth/guards/auth.guard.js';
 import { CurrentUser } from '../auth/decorators/current-user.decorator.js';
 import type { User, UserProfile } from '../generated/prisma/client.js';
+import { FeatureFlagGuard, RequireFeature } from '../remote-config/feature-flag.guard.js';
 
 @Controller('bookings')
-@UseGuards(AuthGuard)
+@UseGuards(AuthGuard, FeatureFlagGuard)
+@RequireFeature('bookings_enabled')
 export class BookingsController {
   constructor(private readonly bookingsService: BookingsService) {}
 

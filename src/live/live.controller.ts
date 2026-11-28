@@ -16,8 +16,11 @@ import { AuthGuard } from '../auth/guards/auth.guard.js';
 import { CurrentUser } from '../auth/decorators/current-user.decorator.js';
 import { SessionService } from '../auth/services/session.service.js';
 import type { User, UserProfile } from '../generated/prisma/client.js';
+import { FeatureFlagGuard, RequireFeature } from '../remote-config/feature-flag.guard.js';
 
 @Controller('live-sessions')
+@UseGuards(FeatureFlagGuard)
+@RequireFeature('live_classes_enabled')
 export class LiveController {
   constructor(
     private readonly liveService: LiveService,

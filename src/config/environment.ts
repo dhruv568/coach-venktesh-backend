@@ -48,9 +48,17 @@ export function validateEnvironment(input: Record<string, unknown>): Environment
     if (db.searchParams.has('user') || decodeURIComponent(db.username) === 'postgres') throw new Error('Production requires a non-superuser database role');
   }
   // ConfigModule installs only the keys returned by this validator.
-  for (const key of ['SMS_PROVIDER', 'MYPROFUNNELS_SMS_API_KEY', 'MYPROFUNNELS_OTP_API_URL',
+  for (const key of [
+    'SMS_PROVIDER', 'MYPROFUNNELS_SMS_API_KEY', 'MYPROFUNNELS_OTP_API_URL',
     'MYPROFUNNELS_OTP_VERIFY_URL', 'MYPROFUNNELS_OTP_ID', 'MYPROFUNNELS_OTP_LENGTH',
-    'MYPROFUNNELS_OTP_EXPIRY']) {
+    'MYPROFUNNELS_OTP_EXPIRY',
+    'SUPER_ADMIN_PHONE', 'ADMIN_RECENT_AUTH_MINUTES', 'APP_VERSION',
+    'PAYMENT_PROVIDER', 'PAYMENTS_ENABLED', 'RAZORPAY_KEY_ID', 'RAZORPAY_KEY_SECRET', 'RAZORPAY_WEBHOOK_SECRET',
+    'MUX_ENABLED', 'MUX_TOKEN_ID', 'MUX_TOKEN_SECRET', 'MUX_ENVIRONMENT_ID',
+    'MUX_SIGNING_KEY_ID', 'MUX_SIGNING_PRIVATE_KEY', 'MUX_WEBHOOK_SECRET',
+    'FIREBASE_PROJECT_ID', 'FIREBASE_CLIENT_EMAIL', 'FIREBASE_PRIVATE_KEY',
+    'ZOOM_ACCOUNT_ID', 'ZOOM_CLIENT_ID', 'ZOOM_CLIENT_SECRET',
+  ]) {
     if (typeof input[key] === 'string') Object.assign(env, { [key]: input[key] });
   }
   return env;

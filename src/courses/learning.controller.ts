@@ -5,8 +5,10 @@ import type { User } from '../generated/prisma/client.js';
 import { LearningService } from './learning.service.js';
 import { MediaAccessService } from './media-access.service.js';
 import { EmptyEnrollmentBodyPipe, PageQuery, PositionDto, VersionDto } from './course.dto.js';
+import { FeatureFlagGuard, RequireFeature } from '../remote-config/feature-flag.guard.js';
 @Controller()
-@UseGuards(AuthGuard)
+@UseGuards(AuthGuard, FeatureFlagGuard)
+@RequireFeature('courses_enabled')
 export class LearningController {
   constructor(private readonly learning: LearningService, private readonly media: MediaAccessService) {}
   @Post('courses/:courseId/enrollments') enroll(@CurrentUser() user: User, @Param('courseId', ParseUUIDPipe) id: string, @Body(new EmptyEnrollmentBodyPipe()) _body: unknown) { return this.learning.enrollFree(user.id, id); }

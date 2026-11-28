@@ -10,6 +10,13 @@ coverage/
 *.pem
 *.key
 *.pfx
+*.p12
+*.jks
+*.der
+*.keystore
+*firebase*adminsdk*.json
+service-account*.json
+service_account*.json
 .local/
 
 # Local backups and audit files
