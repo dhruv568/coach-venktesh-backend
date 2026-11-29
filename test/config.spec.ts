@@ -33,3 +33,49 @@ test('production rejects ambiguous TLS or database identity settings', () => {
     assert.throws(() => validateEnvironment({ ...config, DATABASE_URL: url.href + suffix }));
   }
 });
+
+test('payment environment validation enforces production safety locks and key-environment isolation', () => {
+  const prodBase = {
+    ...valid,
+    NODE_ENV: 'production',
+    DATABASE_URL: 'postgresql://app:fixture_only@db.example.test/app?sslmode=verify-full',
+    CORS_ALLOWED_ORIGINS: 'https://example.test',
+  };
+
+  assert.equal(
+    validateEnvironment({ ...prodBase, PAYMENTS_ENABLED: 'false', PAYMENT_PROVIDER: 'razorpay' }).NODE_ENV,
+    'production',
+  );
+
+  for (const badProd of [
+    { PAYMENTS_ENABLED: 'invalid' },
+    { PAYMENTS_ENABLED: 'false', RAZORPAY_KEY_ID: 'rzp_test_leak123' },
+    { PAYMENTS_ENABLED: 'true', PAYMENT_PROVIDER: 'mock' },
+    { PAYMENTS_ENABLED: 'true', PAYMENT_PROVIDER: 'razorpay-test', RAZORPAY_KEY_ID: 'rzp_test_123', RAZORPAY_KEY_SECRET: 'sec1', RAZORPAY_WEBHOOK_SECRET: 'sec2' },
+    { PAYMENTS_ENABLED: 'true', PAYMENT_PROVIDER: 'razorpay', RAZORPAY_KEY_ID: 'rzp_live_123', RAZORPAY_KEY_SECRET: 'dup_secret', RAZORPAY_WEBHOOK_SECRET: 'dup_secret' },
+  ]) {
+    assert.throws(() => validateEnvironment({ ...prodBase, ...badProd }));
+  }
+
+  const validLiveProd = validateEnvironment({
+    ...prodBase,
+    PAYMENTS_ENABLED: 'true',
+    PAYMENT_PROVIDER: 'razorpay',
+    RAZORPAY_KEY_ID: 'rzp_live_valid123',
+    RAZORPAY_KEY_SECRET: 'live_api_secret_123',
+    RAZORPAY_WEBHOOK_SECRET: 'live_webhook_secret_456',
+  });
+  assert.equal(validLiveProd.NODE_ENV, 'production');
+
+  assert.throws(() => validateEnvironment({ ...valid, RAZORPAY_KEY_ID: 'rzp_live_devleak' }));
+  assert.throws(() =>
+    validateEnvironment({
+      ...valid,
+      PAYMENTS_ENABLED: 'true',
+      PAYMENT_PROVIDER: 'razorpay',
+      RAZORPAY_KEY_ID: 'rzp_test_123',
+      RAZORPAY_KEY_SECRET: 'sec1',
+      RAZORPAY_WEBHOOK_SECRET: 'sec2',
+    }),
+  );
+});

@@ -706,6 +706,12 @@ export class AdminController {
     return this.troubleshooting.diagnoseFirebase();
   }
 
+  @Get('troubleshooting/payments')
+  @RequirePermissions('diagnostics:read')
+  diagnosePayments() {
+    return this.troubleshooting.diagnosePayments();
+  }
+
   @Get('troubleshooting/actions')
   @RequirePermissions('diagnostics:read')
   listRepairActions() {

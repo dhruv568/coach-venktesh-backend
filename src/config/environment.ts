@@ -1,5 +1,6 @@
 import { plainToInstance } from 'class-transformer';
 import { IsIn, IsInt, IsString, Max, Min, validateSync } from 'class-validator';
+import { classifyRazorpayKeyPrefix, normalizePaymentProviderName } from '../payments/razorpay-config.js';
 
 class Environment {
   @IsIn(['development', 'test', 'production'])
@@ -16,6 +17,51 @@ class Environment {
 
   @IsIn(['127.0.0.1', '0.0.0.0', '::1'])
   BIND_HOST!: string;
+}
+
+function validatePaymentSettings(input: Record<string, unknown>, nodeEnv: 'development' | 'test' | 'production'): void {
+  const rawEnabled = typeof input['PAYMENTS_ENABLED'] === 'string' ? input['PAYMENTS_ENABLED'].trim() : '';
+  if (rawEnabled && !['true', 'false'].includes(rawEnabled)) {
+    throw new Error('PAYMENTS_ENABLED must be true or false');
+  }
+  const enabled = rawEnabled === 'true';
+  const rawProvider = typeof input['PAYMENT_PROVIDER'] === 'string' ? input['PAYMENT_PROVIDER'].trim() : '';
+  const provider = normalizePaymentProviderName(rawProvider);
+  const keyId = typeof input['RAZORPAY_KEY_ID'] === 'string' ? input['RAZORPAY_KEY_ID'].trim() : '';
+  const keySecret = typeof input['RAZORPAY_KEY_SECRET'] === 'string' ? input['RAZORPAY_KEY_SECRET'].trim() : '';
+  const webhookSecret = typeof input['RAZORPAY_WEBHOOK_SECRET'] === 'string' ? input['RAZORPAY_WEBHOOK_SECRET'].trim() : '';
+  const keyPrefix = classifyRazorpayKeyPrefix(keyId);
+
+  if (nodeEnv === 'production') {
+    if (keyPrefix === 'rzp_test_') {
+      throw new Error('Test payment key prefix is not allowed in production');
+    }
+    if (enabled) {
+      if (provider !== 'razorpay') {
+        throw new Error('Production payments require PAYMENT_PROVIDER=razorpay');
+      }
+      if (keyPrefix !== 'rzp_live_') {
+        throw new Error('Production payments require a valid live Razorpay key ID');
+      }
+      if (!keySecret || !webhookSecret || keySecret === webhookSecret || keyId === keySecret || keyId === webhookSecret) {
+        throw new Error('Production payments require distinct Razorpay API and webhook secrets');
+      }
+    }
+  } else {
+    if (keyPrefix === 'rzp_live_') {
+      throw new Error('Live payment key prefix is not allowed outside production');
+    }
+    if (enabled) {
+      if (!['mock', 'razorpay-test'].includes(provider)) {
+        throw new Error('Non-production payments require PAYMENT_PROVIDER=mock or razorpay-test');
+      }
+      if (provider === 'razorpay-test') {
+        if (keyPrefix !== 'rzp_test_' || !keySecret || !webhookSecret) {
+          throw new Error('Sandbox payments require a test Razorpay key ID, secret, and webhook secret');
+        }
+      }
+    }
+  }
 }
 
 export function validateEnvironment(input: Record<string, unknown>): Environment {
@@ -47,6 +93,7 @@ export function validateEnvironment(input: Record<string, unknown>): Environment
     if (db.searchParams.getAll('sslmode').length !== 1 || db.searchParams.get('sslmode') !== 'verify-full') throw new Error('Production DATABASE_URL requires sslmode=verify-full');
     if (db.searchParams.has('user') || decodeURIComponent(db.username) === 'postgres') throw new Error('Production requires a non-superuser database role');
   }
+  validatePaymentSettings(input, env.NODE_ENV);
   // ConfigModule installs only the keys returned by this validator.
   for (const key of [
     'SMS_PROVIDER', 'MYPROFUNNELS_SMS_API_KEY', 'MYPROFUNNELS_OTP_API_URL',

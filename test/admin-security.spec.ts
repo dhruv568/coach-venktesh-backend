@@ -59,3 +59,35 @@ test('IntegrationsHealthService reports Not Configured or Degraded without leaki
   assert.equal(items.find((i) => i.key === 'zoom')?.status, 'Not Configured');
   assert.doesNotMatch(JSON.stringify(items), new RegExp(secretMarker));
 });
+
+test('IntegrationsHealthService reports Razorpay sandbox and locked production safely without exposing secrets', () => {
+  const lockedProd = new IntegrationsHealthService(
+    firebaseTestConfig({
+      NODE_ENV: 'production',
+      PAYMENTS_ENABLED: 'false',
+      PAYMENT_PROVIDER: 'razorpay',
+      RAZORPAY_KEY_ID: 'rzp_live_hidden123',
+      RAZORPAY_KEY_SECRET: 'SECRET_SHOULD_NOT_APPEAR_1',
+      RAZORPAY_WEBHOOK_SECRET: 'SECRET_SHOULD_NOT_APPEAR_2',
+    }),
+  );
+  const prodLockedItem = lockedProd.getIntegrationsHealth().find((i) => i.key === 'razorpay');
+  assert.equal(prodLockedItem?.status, 'Degraded');
+  assert.equal(prodLockedItem?.configured, false);
+  assert.doesNotMatch(JSON.stringify(prodLockedItem), /SECRET_SHOULD_NOT_APPEAR|rzp_live_hidden123|RAZORPAY_KEY_SECRET/);
+
+  const sandboxReady = new IntegrationsHealthService(
+    firebaseTestConfig({
+      NODE_ENV: 'development',
+      PAYMENTS_ENABLED: 'true',
+      PAYMENT_PROVIDER: 'razorpay-test',
+      RAZORPAY_KEY_ID: 'rzp_test_sandbox123',
+      RAZORPAY_KEY_SECRET: 'SECRET_SHOULD_NOT_APPEAR_3',
+      RAZORPAY_WEBHOOK_SECRET: 'SECRET_SHOULD_NOT_APPEAR_4',
+    }),
+  );
+  const sandboxItem = sandboxReady.getIntegrationsHealth().find((i) => i.key === 'razorpay');
+  assert.equal(sandboxItem?.status, 'Healthy');
+  assert.equal(sandboxItem?.configured, true);
+  assert.doesNotMatch(JSON.stringify(sandboxItem), /SECRET_SHOULD_NOT_APPEAR|rzp_test_sandbox123|RAZORPAY_KEY_SECRET/);
+});

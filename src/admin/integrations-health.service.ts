@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { inspectMuxConfiguration } from '../mux/mux-config.js';
 import { inspectZoomConfiguration } from '../zoom/zoom-config.js';
 import { inspectFirebaseConfiguration } from '../notifications/firebase-config.js';
+import { inspectRazorpayConfiguration } from '../payments/razorpay-config.js';
 
 export type HealthStatusLevel = 'Healthy' | 'Degraded' | 'Unavailable' | 'Not Configured';
 
@@ -45,29 +46,7 @@ export class IntegrationsHealthService {
           : 'Not Configured';
 
     // 2. Razorpay Payments
-    const paymentsEnabled = this.valueOf('PAYMENTS_ENABLED') === 'true';
-    const paymentProvider = this.valueOf('PAYMENT_PROVIDER');
-    const razorpayId = this.valueOf('RAZORPAY_KEY_ID');
-    const razorpayConfigured =
-      this.hasNonEmpty('RAZORPAY_KEY_ID') &&
-      this.hasNonEmpty('RAZORPAY_KEY_SECRET') &&
-      this.hasNonEmpty('RAZORPAY_WEBHOOK_SECRET');
-    const razorpayAny =
-      this.hasNonEmpty('RAZORPAY_KEY_ID') ||
-      this.hasNonEmpty('RAZORPAY_KEY_SECRET') ||
-      this.hasNonEmpty('RAZORPAY_WEBHOOK_SECRET');
-    let razorpayStatus: HealthStatusLevel = 'Not Configured';
-    let razorpaySummary = 'Live payments are disabled and Razorpay keys are not configured.';
-    if (paymentsEnabled && paymentProvider === 'razorpay-test' && razorpayConfigured) {
-      razorpayStatus = /^rzp_test_/.test(razorpayId) ? 'Healthy' : 'Degraded';
-      razorpaySummary =
-        razorpayStatus === 'Healthy'
-          ? 'Razorpay sandbox test mode is configured.'
-          : 'Razorpay sandbox key format requires verification.';
-    } else if (razorpayAny) {
-      razorpayStatus = 'Degraded';
-      razorpaySummary = 'Partial Razorpay configuration present; live payments remain disabled.';
-    }
+    const razorpayInspection = inspectRazorpayConfiguration(this.config);
 
     // 3. Mux Video Delivery
     const muxInspection = inspectMuxConfiguration(this.config);
@@ -94,9 +73,9 @@ export class IntegrationsHealthService {
       {
         key: 'razorpay',
         name: 'Razorpay Payments',
-        status: razorpayStatus,
-        configured: razorpayConfigured && paymentsEnabled,
-        summary: razorpaySummary,
+        status: razorpayInspection.status,
+        configured: razorpayInspection.liveExecutionAllowed,
+        summary: razorpayInspection.summary,
       },
       {
         key: 'mux',

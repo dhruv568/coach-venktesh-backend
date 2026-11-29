@@ -12,6 +12,7 @@ import { PrismaService } from '../database/prisma.service.js';
 import { maskPhone } from '../auth/permissions.js';
 import { AuditService } from './audit.service.js';
 import { IntegrationsHealthService } from './integrations-health.service.js';
+import { inspectRazorpayConfiguration } from '../payments/razorpay-config.js';
 import { AvailabilityService } from '../bookings/availability.service.js';
 import { ZoomService } from '../zoom/zoom.service.js';
 import { FirebaseAdminService } from '../notifications/firebase-admin.service.js';
@@ -1485,6 +1486,7 @@ export class AdminOperationsService {
         ? {
             OR: [
               { providerOrderId: { contains: query.search, mode: 'insensitive' } },
+              { transactions: { some: { providerPaymentId: { contains: query.search, mode: 'insensitive' } } } },
               { user: { phone: { contains: query.search, mode: 'insensitive' } } },
               { user: { profile: { is: { name: { contains: query.search, mode: 'insensitive' } } } } },
               { course: { title: { contains: query.search, mode: 'insensitive' } } },
@@ -1557,12 +1559,18 @@ export class AdminOperationsService {
       this.prisma.paymentOrder.count({ where: { status: 'RECONCILIATION_REQUIRED' } }),
     ]);
 
-    const paymentsEnabled =
-      (this.config.get<string>('PAYMENTS_ENABLED') ?? process.env['PAYMENTS_ENABLED']) === 'true' &&
-      (this.config.get<string>('NODE_ENV') ?? process.env['NODE_ENV']) !== 'production';
+    const razorpay = inspectRazorpayConfiguration(this.config);
 
     return {
-      livePaymentsEnabled: paymentsEnabled,
+      livePaymentsEnabled: razorpay.liveExecutionAllowed,
+      gateway: {
+        mode: razorpay.mode,
+        provider: razorpay.provider,
+        status: razorpay.status,
+        summary: razorpay.summary,
+        keyIdPrefix: razorpay.keyIdPrefix,
+        webhookConfigured: razorpay.webhookSecretConfigured,
+      },
       summary: {
         totalOrders: totalAll,
         capturedCount: capturedAgg._count._all,

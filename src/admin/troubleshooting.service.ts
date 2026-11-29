@@ -14,6 +14,7 @@ import { IntegrationsHealthService } from './integrations-health.service.js';
 import { MuxService } from '../mux/mux.service.js';
 import { ZoomService } from '../zoom/zoom.service.js';
 import { FirebaseAdminService } from '../notifications/firebase-admin.service.js';
+import { inspectRazorpayConfiguration } from '../payments/razorpay-config.js';
 import type { ExecuteRepairActionDto } from './admin.dto.js';
 
 export interface RepairActionDefinition {
@@ -703,6 +704,121 @@ export class TroubleshootingService {
         hookEventsQueued: (hookCounts['QUEUED'] ?? 0) + (hookCounts['SCHEDULED'] ?? 0),
       },
       recentFailedJobs,
+    };
+  }
+
+  async diagnosePayments() {
+    const configuration = inspectRazorpayConfiguration(this.config);
+    const staleThreshold = new Date(Date.now() - 15 * 60_000);
+
+    const [
+      orderTotals,
+      reconciliationOrders,
+      stalePendingMissingGatewayOrder,
+      recentWebhooks,
+      webhookEventCount,
+      duplicateCaptureEvents,
+    ] = await Promise.all([
+      this.prisma.paymentOrder.groupBy({
+        by: ['status'],
+        _count: { _all: true },
+        _sum: { amountMinor: true },
+      }),
+      this.prisma.paymentOrder.findMany({
+        where: { status: { in: ['RECONCILIATION_REQUIRED', 'FAILED'] } },
+        orderBy: { updatedAt: 'desc' },
+        take: 25,
+        select: {
+          id: true,
+          purpose: true,
+          provider: true,
+          providerOrderId: true,
+          amountMinor: true,
+          currency: true,
+          status: true,
+          bookingId: true,
+          courseId: true,
+          verifiedAt: true,
+          createdAt: true,
+          updatedAt: true,
+        },
+      }),
+      this.prisma.paymentOrder.findMany({
+        where: {
+          status: 'PENDING',
+          providerOrderId: null,
+          createdAt: { lt: staleThreshold },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 25,
+        select: {
+          id: true,
+          purpose: true,
+          provider: true,
+          amountMinor: true,
+          currency: true,
+          bookingId: true,
+          createdAt: true,
+        },
+      }),
+      this.prisma.paymentWebhookEvent.findMany({
+        orderBy: { receivedAt: 'desc' },
+        take: 20,
+        select: {
+          id: true,
+          provider: true,
+          eventId: true,
+          eventType: true,
+          receivedAt: true,
+          processedAt: true,
+        },
+      }),
+      this.prisma.paymentWebhookEvent.count(),
+      this.prisma.systemOperationEvent.findMany({
+        where: { category: 'INTEGRATION', operationName: 'RAZORPAY_DUPLICATE_CAPTURE' },
+        orderBy: { createdAt: 'desc' },
+        take: 15,
+        select: {
+          id: true,
+          operationName: true,
+          sanitizedMessage: true,
+          metadata: true,
+          createdAt: true,
+        },
+      }),
+    ]);
+
+    const statusCounts: Record<string, number> = {};
+    let capturedVolumeMinor = 0;
+    for (const row of orderTotals) {
+      statusCounts[row.status] = row._count._all;
+      if (row.status === 'CAPTURED') {
+        capturedVolumeMinor = row._sum.amountMinor ?? 0;
+      }
+    }
+
+    return {
+      configuration,
+      liveExecutionAllowed: configuration.liveExecutionAllowed,
+      summary: {
+        pendingCount: statusCounts['PENDING'] ?? 0,
+        capturedCount: statusCounts['CAPTURED'] ?? 0,
+        failedCount: statusCounts['FAILED'] ?? 0,
+        reconciliationRequiredCount: statusCounts['RECONCILIATION_REQUIRED'] ?? 0,
+        capturedVolumeMinor,
+        currency: 'INR',
+        staleUnlinkedPendingCount: stalePendingMissingGatewayOrder.length,
+        duplicateCaptureAlertsCount: duplicateCaptureEvents.length,
+        webhookEventsCount: webhookEventCount,
+      },
+      reconciliationOrders,
+      stalePendingMissingGatewayOrder,
+      duplicateCaptureEvents,
+      webhooks: {
+        configured: configuration.webhookSecretConfigured,
+        totalEvents: webhookEventCount,
+        recentEvents: recentWebhooks,
+      },
     };
   }
 
