@@ -3,16 +3,20 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import type { Prisma, User } from '../generated/prisma/client.js';
 import { PrismaService } from '../database/prisma.service.js';
 import { maskEmail, maskPhone } from '../auth/permissions.js';
 import { MuxService } from '../mux/mux.service.js';
 import { MediaAccessService } from '../courses/media-access.service.js';
+import { NotificationHooksService } from '../notifications/notification-hooks.service.js';
 import { AuditService } from './audit.service.js';
 import type {
   AdminCoursesQueryDto,
+  AdminGrantEnrollmentDto,
   AdminPageQueryDto,
+  AdminUpdateEnrollmentStatusDto,
   ArchiveLessonVideoDto,
   CreateCategoryDto,
   CreateCourseDto,
@@ -34,6 +38,7 @@ export class AdminCoursesService {
     private readonly audit: AuditService,
     private readonly mux: MuxService,
     private readonly mediaAccess: MediaAccessService,
+    @Optional() private readonly notifications?: NotificationHooksService,
   ) {}
 
   async listCategories(query: AdminPageQueryDto) {
@@ -312,6 +317,13 @@ export class AdminCoursesService {
       data: { publicationStatus: dto.publicationStatus },
     });
 
+    if (existing.publicationStatus !== 'PUBLISHED' && updated.publicationStatus === 'PUBLISHED') {
+      await this.notifications?.prepareCoursePublished({
+        id: updated.id,
+        title: updated.title,
+      });
+    }
+
     await this.audit.record({
       actorUserId: actor.id,
       actorRole: actor.role,
@@ -526,6 +538,19 @@ export class AdminCoursesService {
       });
 
       await this.syncCourseDuration(tx, courseId);
+      if (existing.publicationStatus !== 'PUBLISHED' && updated.publicationStatus === 'PUBLISHED') {
+        const course = await tx.course.findUnique({
+          where: { id: courseId },
+          select: { id: true, title: true, publicationStatus: true },
+        });
+        if (course && course.publicationStatus === 'PUBLISHED') {
+          await this.notifications?.prepareCourseLessonPublished(
+            { id: course.id, title: course.title },
+            { id: updated.id, title: updated.title },
+            tx,
+          );
+        }
+      }
       await this.audit.record(
         {
           actorUserId: actor.id,
@@ -706,6 +731,128 @@ export class AdminCoursesService {
       total,
       page,
       pageSize,
+    };
+  }
+
+  async grantCourseEnrollment(
+    actor: User,
+    courseId: string,
+    dto: AdminGrantEnrollmentDto,
+    requestId: string,
+  ) {
+    const [course, targetUser] = await Promise.all([
+      this.prisma.course.findUnique({ where: { id: courseId }, select: { id: true, title: true } }),
+      this.prisma.user.findUnique({
+        where: { id: dto.userId },
+        select: { id: true, status: true, phone: true, profile: { select: { name: true } } },
+      }),
+    ]);
+    if (!course) throw new NotFoundException('Course not found');
+    if (!targetUser) throw new NotFoundException('User not found');
+    if (targetUser.status !== 'ACTIVE') {
+      throw new BadRequestException('Cannot grant enrollment to a suspended or deactivated user');
+    }
+
+    const existing = await this.prisma.enrollment.findUnique({
+      where: { userId_courseId: { userId: targetUser.id, courseId } },
+    });
+
+    const enrollment = existing
+      ? await this.prisma.enrollment.update({
+          where: { id: existing.id },
+          data: {
+            enrollmentStatus: 'ACTIVE',
+            ...(existing.enrollmentStatus === 'REVOKED' ? { accessSource: 'ADMIN_GRANT' } : {}),
+          },
+        })
+      : await this.prisma.enrollment.create({
+          data: {
+            userId: targetUser.id,
+            courseId,
+            enrollmentStatus: 'ACTIVE',
+            accessSource: 'ADMIN_GRANT',
+          },
+        });
+
+    await this.audit.record({
+      actorUserId: actor.id,
+      actorRole: actor.role,
+      actionType: 'ENROLLMENT_GRANT',
+      targetResource: 'enrollment',
+      targetId: enrollment.id,
+      previousValues: existing ? { enrollmentStatus: existing.enrollmentStatus } : null,
+      updatedValues: {
+        courseId,
+        userId: targetUser.id,
+        enrollmentStatus: enrollment.enrollmentStatus,
+        accessSource: enrollment.accessSource,
+        reason: dto.reason?.trim() || null,
+      },
+      result: 'SUCCESS',
+      requestId,
+    });
+
+    return {
+      id: enrollment.id,
+      courseId: enrollment.courseId,
+      enrollmentStatus: enrollment.enrollmentStatus,
+      accessSource: enrollment.accessSource,
+      enrolledAt: enrollment.enrolledAt,
+      student: {
+        id: targetUser.id,
+        name: targetUser.profile?.name ?? 'Guest',
+        phoneMasked: maskPhone(targetUser.phone),
+        status: targetUser.status,
+      },
+    };
+  }
+
+  async updateEnrollmentStatus(
+    actor: User,
+    enrollmentId: string,
+    dto: AdminUpdateEnrollmentStatusDto,
+    requestId: string,
+  ) {
+    const existing = await this.prisma.enrollment.findUnique({
+      where: { id: enrollmentId },
+      include: {
+        user: { select: { id: true, phone: true, status: true, profile: { select: { name: true } } } },
+      },
+    });
+    if (!existing) throw new NotFoundException('Enrollment not found');
+
+    const updated = await this.prisma.enrollment.update({
+      where: { id: enrollmentId },
+      data: { enrollmentStatus: dto.enrollmentStatus },
+    });
+
+    await this.audit.record({
+      actorUserId: actor.id,
+      actorRole: actor.role,
+      actionType: 'ENROLLMENT_STATUS_UPDATE',
+      targetResource: 'enrollment',
+      targetId: enrollmentId,
+      previousValues: { enrollmentStatus: existing.enrollmentStatus },
+      updatedValues: {
+        enrollmentStatus: updated.enrollmentStatus,
+        reason: dto.reason?.trim() || null,
+      },
+      result: 'SUCCESS',
+      requestId,
+    });
+
+    return {
+      id: updated.id,
+      courseId: updated.courseId,
+      enrollmentStatus: updated.enrollmentStatus,
+      accessSource: updated.accessSource,
+      enrolledAt: updated.enrolledAt,
+      student: {
+        id: existing.user.id,
+        name: existing.user.profile?.name ?? 'Guest',
+        phoneMasked: maskPhone(existing.user.phone),
+        status: existing.user.status,
+      },
     };
   }
 }

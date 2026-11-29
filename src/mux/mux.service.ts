@@ -143,10 +143,28 @@ export class MuxService {
     return { client, webhookSecret: cfg.webhookSecret };
   }
 
-  private resolveUploadCorsOrigin(): string {
+  private resolveUploadCorsOrigin(requestedOrigin?: string): string {
     const origins = allowedOrigins(this.config.get<string>('CORS_ALLOWED_ORIGINS') ?? '');
-    if (origins.length > 0) return origins[0]!;
     const env = this.config.get<string>('NODE_ENV') ?? 'development';
+    const trimmed = requestedOrigin?.trim();
+    if (trimmed) {
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.origin === trimmed) {
+          if (origins.includes(trimmed)) return trimmed;
+          if (
+            env !== 'production' &&
+            parsed.protocol === 'http:' &&
+            (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+          ) {
+            return trimmed;
+          }
+        }
+      } catch {
+        // Ignore malformed requestedOrigin and fall back safely.
+      }
+    }
+    if (origins.length > 0) return origins[0]!;
     if (env === 'production') {
       throw new ServiceUnavailableException('CORS_ALLOWED_ORIGINS must be configured for browser uploads in production');
     }
@@ -193,6 +211,7 @@ export class MuxService {
       videoTitle?: string;
       videoDescription?: string;
       replaceExisting?: boolean;
+      corsOrigin?: string;
     },
     requestId: string,
   ) {
@@ -205,7 +224,7 @@ export class MuxService {
     }
 
     const { client } = this.getClient({ requireEnabled: true });
-    const corsOrigin = this.resolveUploadCorsOrigin();
+    const corsOrigin = this.resolveUploadCorsOrigin(input.corsOrigin);
 
     let upload: { id: string; url?: string; status: string };
     try {

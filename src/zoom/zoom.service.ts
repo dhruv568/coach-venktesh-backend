@@ -696,7 +696,8 @@ export class ZoomService {
           const nextEndAt = rawDuration
             ? new Date(nextStartAt.getTime() + rawDuration * 60_000)
             : new Date(nextStartAt.getTime() + durationMs);
-          await tx.booking.update({
+          const startChanged = nextStartAt.getTime() !== booking.startAt.getTime();
+          const updatedBooking = await tx.booking.update({
             where: { id: booking.id },
             data: {
               startAt: nextStartAt,
@@ -704,7 +705,27 @@ export class ZoomService {
               zoomLastSyncedAt: now,
               zoomSyncError: null,
             },
+            include: { service: { select: { title: true } } },
           });
+          if (startChanged) {
+            const reminderInstant = new Date(nextStartAt.getTime() - 60 * 60 * 1000);
+            if (reminderInstant > now) {
+              await tx.reminderPreference.updateMany({
+                where: { entityType: 'BOOKING', entityId: booking.id, status: 'PENDING' },
+                data: { scheduledFor: reminderInstant },
+              });
+            }
+            await this.notifications.prepareBookingRescheduled(
+              {
+                id: booking.id,
+                userId: booking.userId,
+                serviceTitle: updatedBooking.service.title,
+                previousStartAt: booking.startAt,
+                newStartAt: nextStartAt,
+              },
+              tx,
+            );
+          }
         } else {
           status = 'IGNORED';
         }

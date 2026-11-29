@@ -22,3 +22,9 @@ service_account*.json
 # Local backups and audit files
 *.zip
 audit.json
+
+# Firebase private credentials
+firebase-service-account.json
+*firebase-adminsdk*.json
+service-account*.json
+service_account*.json

@@ -13,6 +13,7 @@ import { AuditService } from './audit.service.js';
 import { IntegrationsHealthService } from './integrations-health.service.js';
 import { MuxService } from '../mux/mux.service.js';
 import { ZoomService } from '../zoom/zoom.service.js';
+import { FirebaseAdminService } from '../notifications/firebase-admin.service.js';
 import type { ExecuteRepairActionDto } from './admin.dto.js';
 
 export interface RepairActionDefinition {
@@ -142,6 +143,7 @@ export class TroubleshootingService {
     private readonly audit: AuditService,
     private readonly mux: MuxService,
     private readonly zoom: ZoomService,
+    private readonly firebaseAdmin: FirebaseAdminService,
   ) {}
 
   async getSystemDiagnostics() {
@@ -635,6 +637,72 @@ export class TroubleshootingService {
         failedCount: webhookCounts['FAILED'] ?? 0,
         recentEvents: recentWebhooks,
       },
+    };
+  }
+
+  async diagnoseFirebase() {
+    const configuration = this.firebaseAdmin.getHealthDiagnostics();
+    const [
+      activeAndroidDevices,
+      activeIosDevices,
+      invalidatedDevices,
+      jobTotals,
+      recentFailedJobs,
+      hookTotals,
+    ] = await Promise.all([
+      this.prisma.notificationDevice.count({
+        where: { isActive: true, notificationsEnabled: true, platform: 'ANDROID' },
+      }),
+      this.prisma.notificationDevice.count({
+        where: { isActive: true, notificationsEnabled: true, platform: 'IOS' },
+      }),
+      this.prisma.notificationDevice.count({ where: { isActive: false } }),
+      this.prisma.notificationJob.groupBy({
+        by: ['status'],
+        _count: { _all: true },
+      }),
+      this.prisma.notificationJob.findMany({
+        where: { status: { in: ['FAILED', 'PARTIAL_FAILURE', 'RETRY_SCHEDULED'] } },
+        orderBy: { updatedAt: 'desc' },
+        take: 15,
+        select: {
+          id: true,
+          campaignId: true,
+          status: true,
+          attemptCount: true,
+          maxAttempts: true,
+          lastErrorCode: true,
+          lastErrorSummary: true,
+          nextRetryAt: true,
+          updatedAt: true,
+        },
+      }),
+      this.prisma.notificationHookEvent.groupBy({
+        by: ['status'],
+        _count: { _all: true },
+      }),
+    ]);
+
+    const jobCounts: Record<string, number> = {};
+    for (const row of jobTotals) jobCounts[row.status] = row._count._all;
+    const hookCounts: Record<string, number> = {};
+    for (const row of hookTotals) hookCounts[row.status] = row._count._all;
+
+    return {
+      configuration,
+      deliverySupported: this.firebaseAdmin.isConfiguredAndEnabled(),
+      summary: {
+        activeAndroidDevices,
+        activeIosDevices,
+        totalActiveDevices: activeAndroidDevices + activeIosDevices,
+        invalidatedDevices,
+        pendingJobs: (jobCounts['PENDING'] ?? 0) + (jobCounts['RETRY_SCHEDULED'] ?? 0),
+        acceptedJobs: jobCounts['PROVIDER_ACCEPTED'] ?? 0,
+        failedJobs: (jobCounts['FAILED'] ?? 0) + (jobCounts['PARTIAL_FAILURE'] ?? 0),
+        hookEventsPrepared: hookCounts['PREPARED_NO_PROVIDER'] ?? 0,
+        hookEventsQueued: (hookCounts['QUEUED'] ?? 0) + (hookCounts['SCHEDULED'] ?? 0),
+      },
+      recentFailedJobs,
     };
   }
 

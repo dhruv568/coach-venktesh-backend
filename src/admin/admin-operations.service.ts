@@ -11,7 +11,10 @@ import type { Prisma, User } from '../generated/prisma/client.js';
 import { PrismaService } from '../database/prisma.service.js';
 import { maskPhone } from '../auth/permissions.js';
 import { AuditService } from './audit.service.js';
+import { IntegrationsHealthService } from './integrations-health.service.js';
+import { AvailabilityService } from '../bookings/availability.service.js';
 import { ZoomService } from '../zoom/zoom.service.js';
+import { FirebaseAdminService } from '../notifications/firebase-admin.service.js';
 import { NotificationHooksService } from '../notifications/notification-hooks.service.js';
 import type {
   AdminBookingsQueryDto,
@@ -22,6 +25,7 @@ import type {
   AdminLiveSessionsQueryDto,
   AdminPageQueryDto,
   AdminPaymentsQueryDto,
+  AdminRescheduleBookingDto,
   AdminUpdateBookingStatusDto,
   AdminUpdateConsultationDto,
   AdminUpdateLiveSessionDto,
@@ -36,6 +40,9 @@ export class AdminOperationsService {
     private readonly config: ConfigService,
     private readonly zoom: ZoomService,
     private readonly notifications: NotificationHooksService,
+    private readonly firebaseAdmin: FirebaseAdminService,
+    private readonly availability: AvailabilityService,
+    private readonly integrations: IntegrationsHealthService,
   ) {}
 
   async listConsultationServices() {
@@ -117,9 +124,31 @@ export class AdminOperationsService {
   async listBookings(query: AdminBookingsQueryDto) {
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;
+    const fromDate = query.from ? new Date(query.from) : undefined;
+    const toDate = query.to ? new Date(query.to) : undefined;
+    if (fromDate && isNaN(fromDate.getTime())) throw new BadRequestException('Invalid from date');
+    if (toDate && isNaN(toDate.getTime())) throw new BadRequestException('Invalid to date');
+
     const where: Prisma.BookingWhereInput = {
       ...(query.status ? { status: query.status } : {}),
       ...(query.consultationServiceId ? { consultationServiceId: query.consultationServiceId } : {}),
+      ...(fromDate || toDate
+        ? {
+            startAt: {
+              ...(fromDate ? { gte: fromDate } : {}),
+              ...(toDate ? { lte: toDate } : {}),
+            },
+          }
+        : {}),
+      ...(query.search
+        ? {
+            OR: [
+              { user: { phone: { contains: query.search, mode: 'insensitive' } } },
+              { user: { profile: { is: { name: { contains: query.search, mode: 'insensitive' } } } } },
+              { service: { title: { contains: query.search, mode: 'insensitive' } } },
+            ],
+          }
+        : {}),
     };
 
     const [items, total] = await Promise.all([
@@ -147,6 +176,13 @@ export class AdminOperationsService {
         currency: b.currency,
         expiresAt: b.expiresAt,
         cancellationReason: b.cancellationReason,
+        clientNotes: b.clientNotes,
+        rescheduledFromId: b.rescheduledFromId,
+        hasZoomMeeting: Boolean(b.zoomMeetingId),
+        zoomMeetingId: b.zoomMeetingId,
+        zoomJoinUrl: b.zoomJoinUrl,
+        zoomMeetingStatus: b.zoomMeetingStatus,
+        zoomSyncError: b.zoomSyncError,
         service: b.service,
         client: {
           id: b.user.id,
@@ -161,6 +197,207 @@ export class AdminOperationsService {
     };
   }
 
+  async getBookingDetail(bookingId: string) {
+    const b = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+      include: {
+        service: {
+          select: {
+            id: true,
+            title: true,
+            slug: true,
+            durationMinutes: true,
+            priceMinor: true,
+            currency: true,
+            bookingType: true,
+          },
+        },
+        user: {
+          select: {
+            id: true,
+            phone: true,
+            status: true,
+            profile: { select: { name: true, email: true } },
+          },
+        },
+        paymentOrders: {
+          orderBy: { createdAt: 'desc' },
+          take: 10,
+          select: {
+            id: true,
+            provider: true,
+            providerOrderId: true,
+            amountMinor: true,
+            currency: true,
+            status: true,
+            verifiedAt: true,
+            fulfilledAt: true,
+            createdAt: true,
+          },
+        },
+      },
+    });
+    if (!b) throw new NotFoundException('Booking not found');
+
+    return {
+      id: b.id,
+      startAt: b.startAt,
+      endAt: b.endAt,
+      status: b.status,
+      paymentStatus: b.paymentStatus,
+      priceMinorSnapshot: b.priceMinorSnapshot,
+      currency: b.currency,
+      expiresAt: b.expiresAt,
+      cancellationReason: b.cancellationReason,
+      cancelledAt: b.cancelledAt,
+      rescheduledFromId: b.rescheduledFromId,
+      clientNotes: b.clientNotes,
+      hasZoomMeeting: Boolean(b.zoomMeetingId),
+      zoomMeetingId: b.zoomMeetingId,
+      zoomJoinUrl: b.zoomJoinUrl,
+      zoomMeetingStatus: b.zoomMeetingStatus,
+      zoomSyncError: b.zoomSyncError,
+      zoomLastSyncedAt: b.zoomLastSyncedAt,
+      service: b.service,
+      client: {
+        id: b.user.id,
+        name: b.user.profile?.name ?? 'Guest',
+        phoneMasked: maskPhone(b.user.phone),
+        status: b.user.status,
+      },
+      paymentOrders: b.paymentOrders,
+      createdAt: b.createdAt,
+      updatedAt: b.updatedAt,
+    };
+  }
+
+  async rescheduleBooking(
+    actor: User,
+    bookingId: string,
+    dto: AdminRescheduleBookingDto,
+    requestId: string,
+  ) {
+    const newStartAt = new Date(dto.newStartAt);
+    if (isNaN(newStartAt.getTime())) {
+      throw new BadRequestException('Invalid newStartAt timestamp');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('booking_schedule_lock'))`;
+      const booking = await tx.booking.findUnique({
+        where: { id: bookingId },
+        include: { service: true },
+      });
+      if (!booking) throw new NotFoundException('Booking not found');
+      if (booking.status !== 'CONFIRMED' && booking.status !== 'PENDING_PAYMENT') {
+        throw new BadRequestException('Only confirmed or pending-payment bookings can be rescheduled');
+      }
+
+      const now = new Date();
+      const newEndAt = new Date(newStartAt.getTime() + booking.service.durationMinutes * 60_000);
+      const overlapping = await tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM bookings
+        WHERE id != ${bookingId}::uuid
+          AND status IN ('CONFIRMED', 'PENDING_PAYMENT')
+          AND (status != 'PENDING_PAYMENT' OR expires_at > ${now})
+          AND start_at < ${newEndAt}
+          AND end_at > ${newStartAt}
+        FOR UPDATE
+      `;
+      if (overlapping.length > 0) {
+        throw new ConflictException('The requested rescheduling slot is already taken');
+      }
+
+      const isAvailable = await this.availability.validateSlotAvailability(
+        booking.consultationServiceId,
+        newStartAt,
+        newEndAt,
+        bookingId,
+        tx,
+      );
+      if (!isAvailable) {
+        throw new ConflictException(
+          'The requested rescheduling slot is outside standard availability or has a conflict',
+        );
+      }
+
+      let syncedZoom: Awaited<ReturnType<ZoomService['updateMeeting']>> | null = null;
+      let zoomSyncError: string | null = null;
+      if (booking.zoomMeetingId && this.zoom.isEnabled()) {
+        try {
+          syncedZoom = await this.zoom.updateMeeting(booking.zoomMeetingId, {
+            startAt: newStartAt,
+            durationMinutes: booking.service.durationMinutes,
+            timezone: 'Asia/Kolkata',
+          });
+        } catch (err) {
+          zoomSyncError = err instanceof Error ? err.message.slice(0, 300) : 'Zoom reschedule sync failed';
+        }
+      }
+
+      const updated = await tx.booking.update({
+        where: { id: bookingId },
+        data: {
+          startAt: newStartAt,
+          endAt: newEndAt,
+          rescheduledFromId: booking.id,
+          ...(syncedZoom
+            ? {
+                zoomJoinUrl: syncedZoom.joinUrl,
+                ...(syncedZoom.startUrl ? { zoomStartUrl: syncedZoom.startUrl } : {}),
+                zoomLastSyncedAt: now,
+                zoomSyncError: null,
+              }
+            : zoomSyncError
+              ? { zoomSyncError, zoomLastSyncedAt: now }
+              : {}),
+        },
+      });
+
+      const reminderInstant = new Date(newStartAt.getTime() - 60 * 60 * 1000);
+      if (reminderInstant > now) {
+        await tx.reminderPreference.updateMany({
+          where: { entityType: 'BOOKING', entityId: bookingId, status: 'PENDING' },
+          data: { scheduledFor: reminderInstant },
+        });
+      }
+
+      if (updated.status === 'CONFIRMED' && booking.startAt.getTime() !== newStartAt.getTime()) {
+        await this.notifications.prepareBookingRescheduled(
+          {
+            id: bookingId,
+            userId: booking.userId,
+            serviceTitle: booking.service.title,
+            previousStartAt: booking.startAt,
+            newStartAt,
+          },
+          tx,
+        );
+      }
+
+      await this.audit.record(
+        {
+          actorUserId: actor.id,
+          actorRole: actor.role,
+          actionType: 'BOOKING_RESCHEDULE',
+          targetResource: 'booking',
+          targetId: bookingId,
+          previousValues: { startAt: booking.startAt, endAt: booking.endAt },
+          updatedValues: {
+            startAt: updated.startAt,
+            endAt: updated.endAt,
+            reason: dto.reason?.trim() || null,
+          },
+          result: 'SUCCESS',
+          requestId,
+        },
+        tx,
+      );
+
+      return this.sanitizeBookingForAdmin(updated);
+    });
+  }
+
   async updateBookingStatus(
     actor: User,
     bookingId: string,
@@ -168,7 +405,10 @@ export class AdminOperationsService {
     requestId: string,
   ) {
     return this.prisma.$transaction(async (tx) => {
-      const booking = await tx.booking.findUnique({ where: { id: bookingId } });
+      const booking = await tx.booking.findUnique({
+        where: { id: bookingId },
+        include: { service: { select: { title: true } } },
+      });
       if (!booking) throw new NotFoundException('Booking not found');
 
       if (
@@ -203,6 +443,25 @@ export class AdminOperationsService {
           where: { entityType: 'BOOKING', entityId: bookingId, status: 'PENDING' },
           data: { status: 'CANCELLED' },
         });
+        await this.notifications.prepareBookingCancelled(
+          {
+            id: bookingId,
+            userId: booking.userId,
+            serviceTitle: booking.service.title,
+            reason: dto.reason?.trim() || 'Cancelled by administrator',
+          },
+          tx,
+        );
+      } else if (dto.status === 'CONFIRMED' && booking.status !== 'CONFIRMED') {
+        await this.notifications.prepareBookingConfirmed(
+          {
+            id: bookingId,
+            userId: booking.userId,
+            serviceTitle: booking.service.title,
+            startAt: booking.startAt,
+          },
+          tx,
+        );
       }
 
       if (dto.status === 'CANCELLED' && booking.zoomMeetingId && this.zoom.isEnabled()) {
@@ -417,6 +676,13 @@ export class AdminOperationsService {
             user: { select: { id: true, phone: true, profile: { select: { name: true } } } },
           },
         },
+        registrations: {
+          orderBy: { registeredAt: 'desc' },
+          take: 100,
+          include: {
+            user: { select: { id: true, phone: true, profile: { select: { name: true } } } },
+          },
+        },
         _count: {
           select: { registrations: { where: { status: 'REGISTERED' } } },
         },
@@ -424,7 +690,7 @@ export class AdminOperationsService {
     });
     if (!session) throw new NotFoundException('Live session not found');
 
-    const { _count, eligibleParticipants, ...safe } = session;
+    const { _count, eligibleParticipants, registrations, ...safe } = session;
     return {
       ...this.sanitizeSessionForAdmin(safe),
       registeredCount: _count.registrations,
@@ -433,6 +699,16 @@ export class AdminOperationsService {
         name: p.user.profile?.name ?? 'User',
         phoneMasked: maskPhone(p.user.phone),
         grantedAt: p.createdAt,
+      })),
+      registrations: registrations.map((r) => ({
+        id: r.id,
+        userId: r.userId,
+        name: r.user.profile?.name ?? 'User',
+        phoneMasked: maskPhone(r.user.phone),
+        status: r.status,
+        reminderEnabled: r.reminderEnabled,
+        registeredAt: r.registeredAt,
+        cancelledAt: r.cancelledAt,
       })),
     };
   }
@@ -1202,9 +1478,31 @@ export class AdminOperationsService {
   async listPayments(query: AdminPaymentsQueryDto) {
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;
-    const where: Prisma.PaymentOrderWhereInput = query.status ? { status: query.status } : {};
+    const where: Prisma.PaymentOrderWhereInput = {
+      ...(query.status ? { status: query.status } : {}),
+      ...(query.purpose ? { purpose: query.purpose } : {}),
+      ...(query.search
+        ? {
+            OR: [
+              { providerOrderId: { contains: query.search, mode: 'insensitive' } },
+              { user: { phone: { contains: query.search, mode: 'insensitive' } } },
+              { user: { profile: { is: { name: { contains: query.search, mode: 'insensitive' } } } } },
+              { course: { title: { contains: query.search, mode: 'insensitive' } } },
+            ],
+          }
+        : {}),
+    };
 
-    const [orders, total, failedDiagnostics] = await Promise.all([
+    const [
+      orders,
+      total,
+      failedDiagnostics,
+      totalAll,
+      capturedAgg,
+      pendingCount,
+      failedCount,
+      reconCount,
+    ] = await Promise.all([
       this.prisma.paymentOrder.findMany({
         where,
         orderBy: { createdAt: 'desc' },
@@ -1214,6 +1512,7 @@ export class AdminOperationsService {
           user: { select: { id: true, phone: true, profile: { select: { name: true } } } },
           booking: { select: { id: true, status: true, paymentStatus: true, startAt: true } },
           course: { select: { id: true, title: true } },
+          liveSession: { select: { id: true, title: true } },
           transactions: {
             orderBy: { createdAt: 'desc' },
             select: {
@@ -1247,6 +1546,15 @@ export class AdminOperationsService {
           updatedAt: true,
         },
       }),
+      this.prisma.paymentOrder.count(),
+      this.prisma.paymentOrder.aggregate({
+        where: { status: 'CAPTURED' },
+        _count: { _all: true },
+        _sum: { amountMinor: true },
+      }),
+      this.prisma.paymentOrder.count({ where: { status: 'PENDING' } }),
+      this.prisma.paymentOrder.count({ where: { status: 'FAILED' } }),
+      this.prisma.paymentOrder.count({ where: { status: 'RECONCILIATION_REQUIRED' } }),
     ]);
 
     const paymentsEnabled =
@@ -1255,6 +1563,15 @@ export class AdminOperationsService {
 
     return {
       livePaymentsEnabled: paymentsEnabled,
+      summary: {
+        totalOrders: totalAll,
+        capturedCount: capturedAgg._count._all,
+        pendingCount,
+        failedCount,
+        reconciliationRequiredCount: reconCount,
+        capturedVolumeMinor: capturedAgg._sum.amountMinor ?? 0,
+        currency: 'INR',
+      },
       items: orders.map((o) => ({
         id: o.id,
         purpose: o.purpose,
@@ -1273,12 +1590,155 @@ export class AdminOperationsService {
         },
         booking: o.booking,
         course: o.course,
+        liveSession: o.liveSession,
         transactions: o.transactions,
       })),
       failedDiagnostics,
       total,
       page,
       pageSize,
+    };
+  }
+
+  async getNotificationsOverview() {
+    const firebaseHealth = this.firebaseAdmin.getHealthDiagnostics();
+    const deliverySupported = this.firebaseAdmin.isConfiguredAndEnabled();
+    const firebase = this.integrations.getIntegrationsHealth().find((i) => i.key === 'firebase') ?? {
+      key: 'firebase' as const,
+      name: 'Firebase Notifications',
+      status: firebaseHealth.status,
+      configured: deliverySupported,
+      summary: firebaseHealth.summary,
+    };
+
+    const [
+      hookEvents,
+      scheduledReminders,
+      totalActiveUsers,
+      optInUsers,
+      publishedCourses,
+      upcomingLiveSessions,
+      activeAndroidDevices,
+      activeIosDevices,
+      campaignCounts,
+      recentCampaigns,
+    ] = await Promise.all([
+      this.prisma.notificationHookEvent.findMany({
+        orderBy: { createdAt: 'desc' },
+        take: 50,
+      }),
+      this.prisma.reminderPreference.findMany({
+        orderBy: { scheduledFor: 'desc' },
+        take: 50,
+        include: {
+          user: {
+            select: {
+              id: true,
+              phone: true,
+              profile: { select: { name: true } },
+            },
+          },
+        },
+      }),
+      this.prisma.user.count({ where: { status: 'ACTIVE' } }),
+      this.prisma.userProfile.count({ where: { notificationsEnabled: true } }),
+      this.prisma.course.count({ where: { publicationStatus: 'PUBLISHED' } }),
+      this.prisma.liveSession.count({
+        where: {
+          startAt: { gte: new Date() },
+          publicationStatus: 'PUBLISHED',
+          sessionStatus: { in: ['SCHEDULED', 'LIVE'] },
+        },
+      }),
+      this.prisma.notificationDevice.count({
+        where: { isActive: true, notificationsEnabled: true, platform: 'ANDROID' },
+      }),
+      this.prisma.notificationDevice.count({
+        where: { isActive: true, notificationsEnabled: true, platform: 'IOS' },
+      }),
+      this.prisma.notificationCampaign.groupBy({
+        by: ['status'],
+        _count: { _all: true },
+      }),
+      this.prisma.notificationCampaign.findMany({
+        orderBy: { createdAt: 'desc' },
+        take: 15,
+        select: {
+          id: true,
+          category: true,
+          audienceType: true,
+          title: true,
+          status: true,
+          scheduledFor: true,
+          targetUserCount: true,
+          targetDeviceCount: true,
+          acceptedCount: true,
+          failedCount: true,
+          skippedCount: true,
+          createdAt: true,
+        },
+      }),
+    ]);
+
+    const campaignsByStatus: Record<string, number> = {};
+    for (const row of campaignCounts) {
+      campaignsByStatus[row.status] = row._count._all;
+    }
+
+    return {
+      firebase: {
+        ...firebase,
+        diagnostics: firebaseHealth,
+      },
+      deliverySupported,
+      deliveryBlockerReason: deliverySupported ? null : firebaseHealth.summary,
+      audienceStats: {
+        totalActiveUsers,
+        optInUsers,
+        publishedCourses,
+        upcomingLiveSessions,
+        registeredDevices: activeAndroidDevices + activeIosDevices,
+        activeAndroidDevices,
+        activeIosDevices,
+      },
+      campaignStats: {
+        scheduled: campaignsByStatus['SCHEDULED'] ?? 0,
+        queued: campaignsByStatus['QUEUED'] ?? 0,
+        dispatching: campaignsByStatus['DISPATCHING'] ?? 0,
+        completed: campaignsByStatus['COMPLETED'] ?? 0,
+        partiallyFailed: campaignsByStatus['PARTIALLY_FAILED'] ?? 0,
+        failed: campaignsByStatus['FAILED'] ?? 0,
+        cancelled: campaignsByStatus['CANCELLED'] ?? 0,
+      },
+      recentCampaigns,
+      hookEvents: hookEvents.map((h) => ({
+        id: h.id,
+        hookType: h.hookType,
+        entityType: h.entityType,
+        entityId: h.entityId,
+        targetAudience: h.targetAudience,
+        title: h.title,
+        payload: h.payload,
+        scheduledFor: h.scheduledFor,
+        status: h.status,
+        campaignId: h.campaignId,
+        createdAt: h.createdAt,
+      })),
+      scheduledReminders: scheduledReminders.map((r) => ({
+        id: r.id,
+        entityType: r.entityType,
+        entityId: r.entityId,
+        minutesBefore: r.minutesBefore,
+        channel: r.channel,
+        isEnabled: r.isEnabled,
+        scheduledFor: r.scheduledFor,
+        status: r.status,
+        recipient: {
+          id: r.user.id,
+          name: r.user.profile?.name ?? 'Guest',
+          phoneMasked: maskPhone(r.user.phone),
+        },
+      })),
     };
   }
 }

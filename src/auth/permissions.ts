@@ -23,6 +23,8 @@ export const ADMIN_PERMISSIONS = [
   'remote_config:publish',
   'app_updates:write',
   'audit_logs:read',
+  'notifications:read',
+  'notifications:send',
 ] as const;
 
 export type AdminPermission = (typeof ADMIN_PERMISSIONS)[number];
@@ -44,6 +46,7 @@ export const ROLE_PERMISSION_CEILING: Record<UserRole, ReadonlySet<AdminPermissi
     'live_sessions:write',
     'payments:read',
     'diagnostics:read',
+    'notifications:read',
   ]),
   SUPER_ADMIN: new Set<AdminPermission>(ADMIN_PERMISSIONS),
 };

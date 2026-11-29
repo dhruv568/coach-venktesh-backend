@@ -115,10 +115,17 @@ export class SessionService {
     });
     if (!session) return false;
 
+    const now = new Date();
     await this.database.session.update({
       where: { id: sessionId },
-      data: { revokedAt: new Date(), revokedReason: 'REVOKED' },
+      data: { revokedAt: now, revokedReason: 'REVOKED' },
     });
+    if (typeof this.database.notificationDevice?.updateMany === 'function') {
+      await this.database.notificationDevice.updateMany({
+        where: { sessionId, isActive: true },
+        data: { isActive: false, invalidatedAt: now, invalidationReason: 'SESSION_REVOKED' },
+      });
+    }
     return true;
   }
 
@@ -129,10 +136,17 @@ export class SessionService {
     });
     if (!session || session.revokedAt) return false;
 
+    const now = new Date();
     await this.database.session.update({
       where: { id: session.id },
-      data: { revokedAt: new Date(), revokedReason: 'LOGOUT' },
+      data: { revokedAt: now, revokedReason: 'LOGOUT' },
     });
+    if (typeof this.database.notificationDevice?.updateMany === 'function') {
+      await this.database.notificationDevice.updateMany({
+        where: { sessionId: session.id, isActive: true },
+        data: { isActive: false, invalidatedAt: now, invalidationReason: 'LOGOUT' },
+      });
+    }
     return true;
   }
 
@@ -158,10 +172,21 @@ export class SessionService {
     reason: SessionRevocationReason = 'REVOKED',
     db: SessionDatabaseClient = this.database,
   ): Promise<number> {
+    const now = new Date();
     const result = await db.session.updateMany({
       where: { userId, revokedAt: null },
-      data: { revokedAt: new Date(), revokedReason: reason },
+      data: { revokedAt: now, revokedReason: reason },
     });
+    if (typeof db.notificationDevice?.updateMany === 'function') {
+      await db.notificationDevice.updateMany({
+        where: { userId, isActive: true },
+        data: {
+          isActive: false,
+          invalidatedAt: now,
+          invalidationReason: reason === 'REPLACED' ? 'SESSION_REPLACED' : reason,
+        },
+      });
+    }
     return result.count;
   }
 

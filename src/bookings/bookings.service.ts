@@ -3,6 +3,7 @@ import {
   NotFoundException,
   BadRequestException,
   ConflictException,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service.js';
@@ -10,6 +11,7 @@ import { AvailabilityService } from './availability.service.js';
 import { CreateBookingDto } from './dto/create-booking.dto.js';
 import { QueryBookingsDto } from './dto/query-bookings.dto.js';
 import { ZoomService } from '../zoom/zoom.service.js';
+import { NotificationHooksService } from '../notifications/notification-hooks.service.js';
 import { BookingStatus, BookingPaymentStatus } from '../generated/prisma/client.js';
 
 export interface PaginatedResult<T> {
@@ -27,6 +29,7 @@ export class BookingsService {
     private readonly prisma: PrismaService,
     private readonly availabilityService: AvailabilityService,
     private readonly zoom: ZoomService,
+    @Optional() private readonly notifications?: NotificationHooksService,
   ) {}
 
   private sanitizeBookingForUser<T extends Record<string, unknown>>(booking: T): Omit<T, 'zoomStartUrl' | 'zoomSyncError'> {
@@ -159,6 +162,18 @@ export class BookingsService {
         });
       }
 
+      if (booking.status === BookingStatus.CONFIRMED) {
+        await this.notifications?.prepareBookingConfirmed(
+          {
+            id: booking.id,
+            userId,
+            serviceTitle: service.title,
+            startAt: booking.startAt,
+          },
+          tx,
+        );
+      }
+
       return booking;
     });
   }
@@ -230,6 +245,16 @@ export class BookingsService {
           });
         }
       }
+
+      await this.notifications?.prepareBookingCancelled(
+        {
+          id: bookingId,
+          userId,
+          serviceTitle: booking.service.title,
+          reason: reason ?? 'Cancelled by user',
+        },
+        tx,
+      );
 
       return this.sanitizeBookingForUser(updated);
     });
@@ -354,6 +379,17 @@ export class BookingsService {
           });
         }
       }
+
+      await this.notifications?.prepareBookingRescheduled(
+        {
+          id: bookingId,
+          userId,
+          serviceTitle: booking.service.title,
+          previousStartAt: booking.startAt,
+          newStartAt,
+        },
+        tx,
+      );
 
       return this.sanitizeBookingForUser(updated);
     });

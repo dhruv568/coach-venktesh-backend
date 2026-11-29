@@ -7,7 +7,13 @@ import {
 import type { Prisma, User } from '../generated/prisma/client.js';
 import { PrismaService } from '../database/prisma.service.js';
 import { SessionService } from '../auth/services/session.service.js';
-import { hashPhoneForLookup, maskEmail, maskPhone } from '../auth/permissions.js';
+import {
+  ADMIN_PERMISSIONS,
+  hashPhoneForLookup,
+  maskEmail,
+  maskPhone,
+  ROLE_PERMISSION_CEILING,
+} from '../auth/permissions.js';
 import { AuditService } from './audit.service.js';
 import type {
   AdminAuthFailuresQueryDto,
@@ -357,5 +363,46 @@ export class AdminUsersService {
     ]);
 
     return { items, total, page, pageSize };
+  }
+
+  async getRolePermissionsMatrix() {
+    const dbRows =
+      typeof this.prisma.rolePermission?.findMany === 'function'
+        ? await this.prisma.rolePermission.findMany({
+            select: { role: true, permission: true },
+          })
+        : [];
+    const dbByRole = new Map<string, Set<string>>();
+    for (const row of dbRows) {
+      const set = dbByRole.get(row.role) ?? new Set<string>();
+      set.add(row.permission);
+      dbByRole.set(row.role, set);
+    }
+
+    const descriptions: Record<'USER' | 'ADMIN' | 'SUPER_ADMIN', string> = {
+      USER: 'Standard learner and consultation client account. No administrative privileges.',
+      ADMIN: 'Operations administrator bounded by the least-privilege server ceiling.',
+      SUPER_ADMIN: 'Full platform governance, role assignment, audit trail, and configuration publishing.',
+    };
+
+    const roles = (['USER', 'ADMIN', 'SUPER_ADMIN'] as const).map((role) => {
+      const ceiling = Array.from(ROLE_PERMISSION_CEILING[role]);
+      const granted = dbByRole.get(role);
+      const effectivePermissions =
+        granted && granted.size > 0
+          ? ceiling.filter((p) => granted.has(p))
+          : ceiling;
+      return {
+        role,
+        description: descriptions[role],
+        ceilingPermissions: ceiling,
+        effectivePermissions,
+      };
+    });
+
+    return {
+      allPermissions: [...ADMIN_PERMISSIONS],
+      roles,
+    };
   }
 }

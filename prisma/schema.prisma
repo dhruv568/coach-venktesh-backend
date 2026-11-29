@@ -55,6 +55,9 @@ model User {
   troubleshootingOps       TroubleshootingOperation[]
   eligibleLiveSessions     LiveSessionParticipant[]   @relation("ParticipantUser")
   grantedLiveSessions      LiveSessionParticipant[]   @relation("ParticipantGrantedBy")
+  notificationDevices      NotificationDevice[]
+  createdCampaigns         NotificationCampaign[]     @relation("CampaignCreatedBy")
+  notificationDeliveries   NotificationDelivery[]
 
   @@map("users")
 }
@@ -92,7 +95,8 @@ model Session {
   createdAt        DateTime                 @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt        DateTime                 @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user                User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  notificationDevices NotificationDevice[]
 
   @@index([userId])
   @@index([tokenHash])
@@ -566,11 +570,200 @@ model NotificationHookEvent {
   payload        Json      @db.JsonB
   scheduledFor   DateTime? @map("scheduled_for") @db.Timestamptz(6)
   status         String    @default("PREPARED_NO_PROVIDER") @db.VarChar(40)
+  dedupeKey      String?   @unique @map("dedupe_key") @db.VarChar(160)
+  campaignId     String?   @map("campaign_id") @db.Uuid
+  processedAt    DateTime? @map("processed_at") @db.Timestamptz(6)
   createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  campaign NotificationCampaign? @relation(fields: [campaignId], references: [id], onDelete: SetNull)
 
   @@index([entityType, entityId, createdAt(sort: Desc)])
   @@index([hookType, status])
   @@map("notification_hook_events")
+}
+
+enum NotificationPlatform {
+  ANDROID
+  IOS
+}
+
+enum NotificationCategory {
+  GENERAL_ANNOUNCEMENT
+  COURSE_UPDATE
+  NEW_COURSE_ANNOUNCEMENT
+  LIVE_SESSION_ANNOUNCEMENT
+  LIVE_SESSION_REMINDER
+  LIVE_SESSION_RESCHEDULED
+  LIVE_SESSION_CANCELLED
+  BOOKING_CONFIRMATION
+  BOOKING_REMINDER
+  BOOKING_RESCHEDULED
+  BOOKING_CANCELLED
+  SELECTED_USERS
+}
+
+enum NotificationAudienceType {
+  ALL_OPTED_IN
+  COURSE_ENROLLED
+  LIVE_SESSION_REGISTERED
+  LIVE_SESSION_ELIGIBLE
+  BOOKING_OWNER
+  SELECTED_USERS
+}
+
+enum NotificationCampaignStatus {
+  DRAFT
+  SCHEDULED
+  QUEUED
+  DISPATCHING
+  COMPLETED
+  PARTIALLY_FAILED
+  FAILED
+  CANCELLED
+}
+
+enum NotificationJobStatus {
+  PENDING
+  PROCESSING
+  RETRY_SCHEDULED
+  PROVIDER_ACCEPTED
+  PARTIAL_FAILURE
+  FAILED
+  CANCELLED
+  SKIPPED
+}
+
+enum NotificationDeliveryStatus {
+  PENDING
+  PROVIDER_ACCEPTED
+  FAILED_TEMPORARY
+  FAILED_PERMANENT
+  INVALID_TOKEN_REMOVED
+  SKIPPED
+}
+
+model NotificationDevice {
+  id                   String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId               String               @map("user_id") @db.Uuid
+  sessionId            String?              @map("session_id") @db.Uuid
+  tokenHash            String               @unique @map("token_hash") @db.VarChar(64)
+  token                String               @db.VarChar(512)
+  platform             NotificationPlatform
+  notificationsEnabled Boolean              @default(true) @map("notifications_enabled")
+  appVersion           String?              @map("app_version") @db.VarChar(40)
+  deviceLabel          String?              @map("device_label") @db.VarChar(120)
+  isActive             Boolean              @default(true) @map("is_active")
+  registeredAt         DateTime             @default(now()) @map("registered_at") @db.Timestamptz(6)
+  lastSeenAt           DateTime             @default(now()) @map("last_seen_at") @db.Timestamptz(6)
+  tokenRefreshedAt     DateTime?            @map("token_refreshed_at") @db.Timestamptz(6)
+  invalidatedAt        DateTime?            @map("invalidated_at") @db.Timestamptz(6)
+  invalidationReason   String?              @map("invalidation_reason") @db.VarChar(120)
+  createdAt            DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime             @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user       User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  session    Session?               @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  deliveries NotificationDelivery[]
+
+  @@index([userId, isActive, notificationsEnabled])
+  @@index([sessionId, isActive])
+  @@index([platform, isActive])
+  @@map("notification_devices")
+}
+
+model NotificationCampaign {
+  id                String                     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  category          NotificationCategory
+  audienceType      NotificationAudienceType   @map("audience_type")
+  entityType        String?                    @map("entity_type") @db.VarChar(40)
+  entityId          String?                    @map("entity_id") @db.Uuid
+  selectedUserIds   Json?                      @map("selected_user_ids") @db.JsonB
+  title             String                     @db.VarChar(120)
+  body              String                     @db.VarChar(500)
+  channelId         String                     @default("announcements") @map("channel_id") @db.VarChar(40)
+  route             String?                    @db.VarChar(200)
+  dataPayload       Json                       @default("{}") @map("data_payload") @db.JsonB
+  scheduledFor      DateTime?                  @map("scheduled_for") @db.Timestamptz(6)
+  status            NotificationCampaignStatus @default(QUEUED)
+  idempotencyKey    String?                    @unique @map("idempotency_key") @db.VarChar(160)
+  createdByUserId   String?                    @map("created_by_user_id") @db.Uuid
+  targetUserCount   Int                        @default(0) @map("target_user_count")
+  targetDeviceCount Int                        @default(0) @map("target_device_count")
+  acceptedCount     Int                        @default(0) @map("accepted_count")
+  failedCount       Int                        @default(0) @map("failed_count")
+  skippedCount      Int                        @default(0) @map("skipped_count")
+  dispatchedAt      DateTime?                  @map("dispatched_at") @db.Timestamptz(6)
+  completedAt       DateTime?                  @map("completed_at") @db.Timestamptz(6)
+  cancelledAt       DateTime?                  @map("cancelled_at") @db.Timestamptz(6)
+  lastErrorSummary  String?                    @map("last_error_summary") @db.VarChar(300)
+  createdAt         DateTime                   @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime                   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  createdBy  User?                   @relation("CampaignCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  jobs       NotificationJob[]
+  deliveries NotificationDelivery[]
+  hookEvents NotificationHookEvent[]
+
+  @@index([status, scheduledFor])
+  @@index([category, createdAt(sort: Desc)])
+  @@index([createdAt(sort: Desc)])
+  @@map("notification_campaigns")
+}
+
+model NotificationJob {
+  id               String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  campaignId       String                @map("campaign_id") @db.Uuid
+  idempotencyKey   String                @unique @map("idempotency_key") @db.VarChar(160)
+  status           NotificationJobStatus @default(PENDING)
+  runAt            DateTime              @default(now()) @map("run_at") @db.Timestamptz(6)
+  attemptCount     Int                   @default(0) @map("attempt_count")
+  maxAttempts      Int                   @default(4) @map("max_attempts")
+  lockedAt         DateTime?             @map("locked_at") @db.Timestamptz(6)
+  lockedBy         String?               @map("locked_by") @db.VarChar(80)
+  lastAttemptAt    DateTime?             @map("last_attempt_at") @db.Timestamptz(6)
+  nextRetryAt      DateTime?             @map("next_retry_at") @db.Timestamptz(6)
+  completedAt      DateTime?             @map("completed_at") @db.Timestamptz(6)
+  lastErrorCode    String?               @map("last_error_code") @db.VarChar(80)
+  lastErrorSummary String?               @map("last_error_summary") @db.VarChar(300)
+  createdAt        DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime              @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  campaign   NotificationCampaign   @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  deliveries NotificationDelivery[]
+
+  @@index([status, runAt])
+  @@index([campaignId])
+  @@map("notification_jobs")
+}
+
+model NotificationDelivery {
+  id                   String                     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  campaignId           String                     @map("campaign_id") @db.Uuid
+  jobId                String                     @map("job_id") @db.Uuid
+  userId               String                     @map("user_id") @db.Uuid
+  deviceId             String?                    @map("device_id") @db.Uuid
+  deliveryKey          String                     @unique @map("delivery_key") @db.VarChar(160)
+  platform             NotificationPlatform?
+  status               NotificationDeliveryStatus @default(PENDING)
+  providerAccepted     Boolean                    @default(false) @map("provider_accepted")
+  deliveryConfirmed    Boolean                    @default(false) @map("delivery_confirmed")
+  providerMessageId    String?                    @map("provider_message_id") @db.VarChar(200)
+  providerErrorCode    String?                    @map("provider_error_code") @db.VarChar(100)
+  providerErrorMessage String?                    @map("provider_error_message") @db.VarChar(300)
+  attemptCount         Int                        @default(0) @map("attempt_count")
+  lastAttemptAt        DateTime?                  @map("last_attempt_at") @db.Timestamptz(6)
+  createdAt            DateTime                   @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime                   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  campaign NotificationCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  job      NotificationJob      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  user     User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  device   NotificationDevice?  @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([campaignId, status])
+  @@index([jobId, status])
+  @@map("notification_deliveries")
 }
 
 model LiveSessionRegistration {

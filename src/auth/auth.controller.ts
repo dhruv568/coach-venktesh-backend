@@ -27,6 +27,7 @@ export class AuthController {
   async validateCurrentSession(@Req() request: AuthenticatedRequest) {
     return {
       valid: true,
+      userId: request.user.id,
       sessionId: request.session.id,
       expiresAt: request.session.expiresAt,
       createdAt: request.session.createdAt,

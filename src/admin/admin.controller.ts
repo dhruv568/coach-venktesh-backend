@@ -29,11 +29,14 @@ import {
   AdminCoursesQueryDto,
   AdminCreateConsultationDto,
   AdminCreateLiveSessionDto,
+  AdminGrantEnrollmentDto,
   AdminLiveSessionsQueryDto,
   AdminPageQueryDto,
   AdminPaymentsQueryDto,
+  AdminRescheduleBookingDto,
   AdminUpdateBookingStatusDto,
   AdminUpdateConsultationDto,
+  AdminUpdateEnrollmentStatusDto,
   AdminUpdateLiveSessionDto,
   AdminUsersQueryDto,
   AdminZoomMeetingsQueryDto,
@@ -60,6 +63,11 @@ import { AdminCoursesService } from './admin-courses.service.js';
 import { AdminOperationsService } from './admin-operations.service.js';
 import { TroubleshootingService } from './troubleshooting.service.js';
 import { AuditService } from './audit.service.js';
+import { NotificationDispatcherService } from '../notifications/notification-dispatcher.service.js';
+import {
+  AdminNotificationCampaignInputDto,
+  AdminNotificationsQueryDto,
+} from '../notifications/notifications.dto.js';
 
 @Controller('admin')
 @UseGuards(AuthGuard, PermissionsGuard, RecentAuthGuard)
@@ -71,6 +79,7 @@ export class AdminController {
     private readonly operations: AdminOperationsService,
     private readonly troubleshooting: TroubleshootingService,
     private readonly audit: AuditService,
+    private readonly notificationDispatcher: NotificationDispatcherService,
   ) {}
 
   private requestId(req: Request): string {
@@ -95,6 +104,12 @@ export class AdminController {
   @RequirePermissions('users:read')
   listAuthFailures(@Query() query: AdminAuthFailuresQueryDto) {
     return this.users.listAuthFailures(query);
+  }
+
+  @Get('roles/permissions')
+  @RequirePermissions('users:read')
+  getRolePermissionsMatrix() {
+    return this.users.getRolePermissionsMatrix();
   }
 
   @Get('users/:userId')
@@ -365,6 +380,30 @@ export class AdminController {
     return this.courses.listCourseEnrollments(courseId, query);
   }
 
+  @Post('courses/:courseId/enrollments')
+  @RequirePermissions('courses:write')
+  @RequireRecentAuth({ requireConfirmationHeader: true })
+  grantCourseEnrollment(
+    @CurrentUser() actor: User,
+    @Param('courseId', ParseUUIDPipe) courseId: string,
+    @Body() dto: AdminGrantEnrollmentDto,
+    @Req() req: Request,
+  ) {
+    return this.courses.grantCourseEnrollment(actor, courseId, dto, this.requestId(req));
+  }
+
+  @Patch('enrollments/:enrollmentId')
+  @RequirePermissions('courses:write')
+  @RequireRecentAuth({ requireConfirmationHeader: true })
+  updateEnrollmentStatus(
+    @CurrentUser() actor: User,
+    @Param('enrollmentId', ParseUUIDPipe) enrollmentId: string,
+    @Body() dto: AdminUpdateEnrollmentStatusDto,
+    @Req() req: Request,
+  ) {
+    return this.courses.updateEnrollmentStatus(actor, enrollmentId, dto, this.requestId(req));
+  }
+
   // Phase 5: Consultations, Bookings, Live Classes, Enrollments, Payments
   @Get('consultations')
   @RequirePermissions('bookings:read')
@@ -397,6 +436,23 @@ export class AdminController {
   @RequirePermissions('bookings:read')
   listBookings(@Query() query: AdminBookingsQueryDto) {
     return this.operations.listBookings(query);
+  }
+
+  @Get('bookings/:bookingId')
+  @RequirePermissions('bookings:read')
+  getBooking(@Param('bookingId', ParseUUIDPipe) bookingId: string) {
+    return this.operations.getBookingDetail(bookingId);
+  }
+
+  @Post('bookings/:bookingId/reschedule')
+  @RequirePermissions('bookings:write')
+  rescheduleBooking(
+    @CurrentUser() actor: User,
+    @Param('bookingId', ParseUUIDPipe) bookingId: string,
+    @Body() dto: AdminRescheduleBookingDto,
+    @Req() req: Request,
+  ) {
+    return this.operations.rescheduleBooking(actor, bookingId, dto, this.requestId(req));
   }
 
   @Patch('bookings/:bookingId/status')
@@ -538,6 +594,75 @@ export class AdminController {
     return this.operations.listPayments(query);
   }
 
+  @Get('notifications/overview')
+  @RequirePermissions('notifications:read')
+  getNotificationsOverview() {
+    return this.operations.getNotificationsOverview();
+  }
+
+  @Get('notifications/campaigns')
+  @RequirePermissions('notifications:read')
+  listNotificationCampaigns(@Query() query: AdminNotificationsQueryDto) {
+    return this.notificationDispatcher.listAdminCampaigns(query);
+  }
+
+  @Get('notifications/campaigns/:campaignId')
+  @RequirePermissions('notifications:read')
+  getNotificationCampaignDetail(@Param('campaignId', ParseUUIDPipe) campaignId: string) {
+    return this.notificationDispatcher.getCampaignDetail(campaignId);
+  }
+
+  @Post('notifications/preview')
+  @RequirePermissions('notifications:read')
+  previewNotificationCampaign(@Body() dto: AdminNotificationCampaignInputDto) {
+    return this.notificationDispatcher.previewAdminCampaign(dto);
+  }
+
+  @Post('notifications/campaigns')
+  @RequirePermissions('notifications:send')
+  @RequireRecentAuth({ requireConfirmationHeader: true })
+  sendNotificationCampaign(
+    @CurrentUser() actor: User,
+    @Body() dto: AdminNotificationCampaignInputDto,
+    @Req() req: Request,
+  ) {
+    return this.notificationDispatcher.sendOrScheduleAdminCampaign(
+      actor,
+      dto,
+      this.requestId(req),
+    );
+  }
+
+  @Post('notifications/campaigns/:campaignId/cancel')
+  @RequirePermissions('notifications:send')
+  @RequireRecentAuth({ requireConfirmationHeader: true })
+  cancelNotificationCampaign(
+    @CurrentUser() actor: User,
+    @Param('campaignId', ParseUUIDPipe) campaignId: string,
+    @Req() req: Request,
+  ) {
+    return this.notificationDispatcher.cancelAdminCampaign(
+      actor,
+      campaignId,
+      this.requestId(req),
+    );
+  }
+
+  @Post('notifications/campaigns/:campaignId/retry')
+  @RequirePermissions('notifications:send')
+  @RequireRecentAuth({ requireConfirmationHeader: true })
+  retryNotificationCampaign(
+    @CurrentUser() actor: User,
+    @Param('campaignId', ParseUUIDPipe) campaignId: string,
+    @Req() req: Request,
+  ) {
+    return this.notificationDispatcher.retryAdminCampaign(
+      actor,
+      campaignId,
+      this.requestId(req),
+    );
+  }
+
   // Phase 6: Smart Troubleshooting Center
   @Get('troubleshooting/diagnostics')
   @RequirePermissions('diagnostics:read')
@@ -573,6 +698,12 @@ export class AdminController {
   @RequirePermissions('diagnostics:read')
   diagnoseZoom() {
     return this.troubleshooting.diagnoseZoom();
+  }
+
+  @Get('troubleshooting/firebase')
+  @RequirePermissions('diagnostics:read')
+  diagnoseFirebase() {
+    return this.troubleshooting.diagnoseFirebase();
   }
 
   @Get('troubleshooting/actions')

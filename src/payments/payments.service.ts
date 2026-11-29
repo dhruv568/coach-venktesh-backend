@@ -1,12 +1,17 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException, ForbiddenException, HttpException, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, ForbiddenException, HttpException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { PrismaService } from '../database/prisma.service.js';
 import { AvailabilityService } from '../bookings/availability.service.js';
+import { NotificationHooksService } from '../notifications/notification-hooks.service.js';
 import { configuredProvider, type PaymentProvider } from './provider.js';
 
 @Injectable()
 export class PaymentsService {
-  constructor(private db: PrismaService, private slots: AvailabilityService) {}
+  constructor(
+    private db: PrismaService,
+    private slots: AvailabilityService,
+    @Optional() private readonly notifications?: NotificationHooksService,
+  ) {}
   provider() { return configuredProvider(process.env); }
   history(userId: string) { return this.db.paymentOrder.findMany({where:{userId},take:50,orderBy:{createdAt:'desc'}}); }
   async get(userId: string,id: string) {
@@ -75,7 +80,7 @@ export class PaymentsService {
       if(prior?.status==='CAPTURED') return {status:o.status};
       await tx.paymentTransaction.upsert({where:{provider_providerPaymentId:{provider:p.name,providerPaymentId:payment}},create:{orderId:id,provider:p.name,providerPaymentId:payment,amountMinor:o.amountMinor,currency:o.currency,status:captured?'CAPTURED':'FAILED',verifiedAt:new Date()},update:{status:captured?'CAPTURED':'FAILED',verifiedAt:new Date()}});
       if(!captured) return {status:o.status}; // Another payment attempt can still capture the same order.
-      const b=o.bookingId ? await tx.booking.findUnique({where:{id:o.bookingId}}):null;
+      const b=o.bookingId ? await tx.booking.findUnique({where:{id:o.bookingId},include:{service:{select:{title:true}}}}):null;
       let eligible=false;
       if(b && b.userId===o.userId && b.status==='PENDING_PAYMENT' && b.paymentStatus==='PENDING' && b.expiresAt && b.expiresAt>new Date() && b.priceMinorSnapshot===remote.amount && b.currency===remote.currency) {
         try { eligible=await this.slots.validateSlotAvailability(b.consultationServiceId,b.startAt,b.endAt,b.id,tx); }
@@ -84,6 +89,9 @@ export class PaymentsService {
       const confirmed=eligible && b && (await tx.booking.updateMany({where:{id:b.id,status:'PENDING_PAYMENT',paymentStatus:'PENDING',expiresAt:{gt:new Date()}},data:{status:'CONFIRMED',paymentStatus:'PAID',expiresAt:null}})).count===1;
       const status=confirmed?'CAPTURED':'RECONCILIATION_REQUIRED';
       await tx.paymentOrder.update({where:{id},data:{status,verifiedAt:new Date(),...(confirmed?{fulfilledAt:new Date()}:{})}});
+      if(confirmed && b) {
+        await this.notifications?.prepareBookingConfirmed({id:b.id,userId:b.userId,serviceTitle:b.service?.title ?? 'Consultation',startAt:b.startAt},tx);
+      }
       return {status};
     });
   }

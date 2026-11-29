@@ -1,7 +1,7 @@
 import 'reflect-metadata';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ConfigService } from '@nestjs/config';
+import { firebaseTestConfig } from './firebase-config-fixture.js';
 import {
   ADMIN_PERMISSIONS,
   maskEmail,
@@ -46,7 +46,7 @@ test('compareSemver accurately orders semantic versions', () => {
 test('IntegrationsHealthService reports Not Configured or Degraded without leaking secrets', () => {
   const secretMarker = 'SECRET_SHOULD_NEVER_APPEAR';
   const service = new IntegrationsHealthService(
-    new ConfigService({
+    firebaseTestConfig({
       NODE_ENV: 'test',
       PAYMENTS_ENABLED: 'false',
       MUX_TOKEN_ID: secretMarker,

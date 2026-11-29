@@ -20,8 +20,10 @@ import {
   BookingStatus,
   CourseVisibility,
   DifficultyLevel,
+  EnrollmentStatus,
   LiveSessionAccessType,
   LiveSessionStatus,
+  PaymentPurpose,
   PublicationStatus,
   UserRole,
   UserStatus,
@@ -191,6 +193,17 @@ export class CreateMuxUploadDto {
   @IsOptional() @IsString() @MaxLength(200) videoTitle?: string;
   @IsOptional() @IsString() @MaxLength(5000) videoDescription?: string;
   @IsOptional() @IsBoolean() replaceExisting?: boolean;
+  @IsOptional() @IsString() @MaxLength(200) corsOrigin?: string;
+}
+
+export class AdminGrantEnrollmentDto {
+  @IsUUID() userId!: string;
+  @IsOptional() @IsString() @MaxLength(300) reason?: string;
+}
+
+export class AdminUpdateEnrollmentStatusDto {
+  @IsEnum(EnrollmentStatus) enrollmentStatus!: EnrollmentStatus;
+  @IsOptional() @IsString() @MaxLength(300) reason?: string;
 }
 
 export class ArchiveLessonVideoDto {
@@ -208,6 +221,18 @@ export class ReorderLessonsDto {
 export class AdminBookingsQueryDto extends AdminPageQueryDto {
   @IsOptional() @IsEnum(BookingStatus) status?: BookingStatus;
   @IsOptional() @IsUUID() consultationServiceId?: string;
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  @Transform(({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value))
+  search?: string;
+  @IsOptional() @IsString() @MaxLength(40) from?: string;
+  @IsOptional() @IsString() @MaxLength(40) to?: string;
+}
+
+export class AdminRescheduleBookingDto {
+  @IsString() @MaxLength(64) newStartAt!: string;
+  @IsOptional() @IsString() @MaxLength(500) reason?: string;
 }
 
 export class AdminUpdateBookingStatusDto {
@@ -330,6 +355,12 @@ export class AdminZoomMeetingsQueryDto {
 export class AdminPaymentsQueryDto extends AdminPageQueryDto {
   @IsOptional() @IsIn(['PENDING', 'FAILED', 'CAPTURED', 'RECONCILIATION_REQUIRED'])
   status?: 'PENDING' | 'FAILED' | 'CAPTURED' | 'RECONCILIATION_REQUIRED';
+  @IsOptional() @IsEnum(PaymentPurpose) purpose?: PaymentPurpose;
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  @Transform(({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value))
+  search?: string;
 }
 
 export class ExecuteRepairActionDto {

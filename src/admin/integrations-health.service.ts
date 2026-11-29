@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { inspectMuxConfiguration } from '../mux/mux-config.js';
 import { inspectZoomConfiguration } from '../zoom/zoom-config.js';
+import { inspectFirebaseConfiguration } from '../notifications/firebase-config.js';
 
 export type HealthStatusLevel = 'Healthy' | 'Degraded' | 'Unavailable' | 'Not Configured';
 
@@ -72,14 +73,7 @@ export class IntegrationsHealthService {
     const muxInspection = inspectMuxConfiguration(this.config);
 
     // 4. Firebase Push / Messaging
-    const firebaseAll =
-      this.hasNonEmpty('FIREBASE_PROJECT_ID') &&
-      this.hasNonEmpty('FIREBASE_CLIENT_EMAIL') &&
-      this.hasNonEmpty('FIREBASE_PRIVATE_KEY');
-    const firebaseAny =
-      this.hasNonEmpty('FIREBASE_PROJECT_ID') ||
-      this.hasNonEmpty('FIREBASE_CLIENT_EMAIL') ||
-      this.hasNonEmpty('FIREBASE_PRIVATE_KEY');
+    const firebaseInspection = inspectFirebaseConfiguration(this.config);
 
     // 5. Zoom Live Sessions
     const zoomInspection = inspectZoomConfiguration(this.config);
@@ -114,13 +108,9 @@ export class IntegrationsHealthService {
       {
         key: 'firebase',
         name: 'Firebase Notifications',
-        status: firebaseAll ? 'Healthy' : firebaseAny ? 'Degraded' : 'Not Configured',
-        configured: firebaseAll,
-        summary: firebaseAll
-          ? 'Firebase service account configured.'
-          : firebaseAny
-            ? 'Partial Firebase settings detected.'
-            : 'Firebase push notifications not configured yet.',
+        status: firebaseInspection.status,
+        configured: firebaseInspection.status === 'Healthy',
+        summary: firebaseInspection.summary,
       },
       {
         key: 'zoom',

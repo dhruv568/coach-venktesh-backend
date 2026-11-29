@@ -581,3 +581,102 @@ test('troubleshooting diagnostics, safe repair actions, idempotency, rollback, a
   assert.ok(auditRes.body.items.length >= 5);
   assert.ok(auditRes.body.items[0].requestId);
 });
+
+test('role permissions matrix, admin course enrollment grant/revoke, booking detail/reschedule, payment summary, and notifications overview work safely', async () => {
+  // 1. Role permissions matrix
+  const matrixRes = await request(server)
+    .get('/api/v1/admin/roles/permissions')
+    .set('Authorization', `Bearer ${superAdminToken}`)
+    .expect(200);
+  assert.ok(Array.isArray(matrixRes.body.roles));
+  assert.equal(matrixRes.body.roles.find((r: { role: string }) => r.role === 'USER').effectivePermissions.length, 0);
+
+  // USER cannot access any of these endpoints (re-issue active session since earlier suspension revoked normalToken)
+  const freshNormalToken = (await new SessionService(runtime).createSession(normalUserId)).token;
+  await request(server)
+    .get('/api/v1/admin/notifications/overview')
+    .set('Authorization', `Bearer ${freshNormalToken}`)
+    .expect(403);
+
+  // 2. Grant & revoke enrollment for normal user
+  const grantRes = await request(server)
+    .post(`/api/v1/admin/courses/${createdCourseId}/enrollments`)
+    .set('Authorization', `Bearer ${superAdminToken}`)
+    .set('X-Admin-Confirm', 'true')
+    .send({ userId: normalUserId, reason: 'Integration grant' })
+    .expect(201);
+  assert.equal(grantRes.body.enrollmentStatus, 'ACTIVE');
+  assert.equal(grantRes.body.accessSource, 'ADMIN_GRANT');
+
+  const revokeEnr = await request(server)
+    .patch(`/api/v1/admin/enrollments/${grantRes.body.id}`)
+    .set('Authorization', `Bearer ${superAdminToken}`)
+    .set('X-Admin-Confirm', 'true')
+    .send({ enrollmentStatus: 'REVOKED', reason: 'Integration revoke' })
+    .expect(200);
+  assert.equal(revokeEnr.body.enrollmentStatus, 'REVOKED');
+
+  // 3. Booking detail + reschedule with availability rule
+  const rule = await owner.availabilityRule.create({
+    data: {
+      serviceId: createdServiceId,
+      dayOfWeek: new Date(Date.now() + 72 * 3600_000).getUTCDay(),
+      startTime: '00:00',
+      endTime: '23:59',
+      slotDurationMinutes: 30,
+      isActive: true,
+      timezone: 'Asia/Kolkata',
+    },
+  });
+  try {
+    const confirmedBooking = await owner.booking.create({
+      data: {
+        userId: normalUserId,
+        consultationServiceId: createdServiceId,
+        startAt: new Date(Date.now() + 48 * 3600_000),
+        endAt: new Date(Date.now() + 48 * 3600_000 + 1800_000),
+        status: 'CONFIRMED',
+        paymentStatus: 'NOT_REQUIRED',
+        priceMinorSnapshot: 0,
+      },
+    });
+    createdBookingIds.push(confirmedBooking.id);
+
+    const detailRes = await request(server)
+      .get(`/api/v1/admin/bookings/${confirmedBooking.id}`)
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .expect(200);
+    assert.equal(detailRes.body.id, confirmedBooking.id);
+    assert.equal(detailRes.body.zoomStartUrl, undefined);
+
+    // Choose a future 30-min slot on the rule's weekday in Kolkata (offset +05:30 -> pick 10:00 UTC = 15:30 IST)
+    const targetDay = new Date(Date.now() + 72 * 3600_000);
+    targetDay.setUTCHours(10, 0, 0, 0);
+    const resched = await request(server)
+      .post(`/api/v1/admin/bookings/${confirmedBooking.id}/reschedule`)
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .send({ newStartAt: targetDay.toISOString(), reason: 'Admin reschedule test' })
+      .expect(201);
+    assert.equal(new Date(resched.body.startAt).getTime(), targetDay.getTime());
+    assert.equal(resched.body.zoomStartUrl, undefined);
+  } finally {
+    await owner.availabilityRule.deleteMany({ where: { id: rule.id } });
+  }
+
+  // 4. Payments summary
+  const payRes = await request(server)
+    .get('/api/v1/admin/payments')
+    .set('Authorization', `Bearer ${superAdminToken}`)
+    .expect(200);
+  assert.equal(typeof payRes.body.summary.totalOrders, 'number');
+  assert.equal(payRes.body.summary.currency, 'INR');
+
+  // 5. Notifications overview (deliverySupported must stay false)
+  const notifRes = await request(server)
+    .get('/api/v1/admin/notifications/overview')
+    .set('Authorization', `Bearer ${superAdminToken}`)
+    .expect(200);
+  assert.equal(notifRes.body.deliverySupported, false);
+  assert.ok(Array.isArray(notifRes.body.hookEvents));
+  assert.ok(Array.isArray(notifRes.body.scheduledReminders));
+});
