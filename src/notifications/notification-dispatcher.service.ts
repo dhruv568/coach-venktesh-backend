@@ -39,10 +39,11 @@ const ACCOUNT_SPECIFIC_CATEGORIES = new Set<NotificationCategory>([
   'BOOKING_RESCHEDULED',
   'BOOKING_CANCELLED',
   'SELECTED_USERS',
+  'SUPPORT_CHAT_REPLY',
 ]);
 
 const ROUTE_ALLOWLIST_REGEX =
-  /^\/(home(\/(live(\/[a-zA-Z0-9_-]{1,64})?|notifications|courses?|service\/[a-zA-Z0-9_-]{1,64}|course\/[a-zA-Z0-9_-]{1,64}|session\/[a-zA-Z0-9_-]{1,64}))?|courses(\/(learning|course\/[a-zA-Z0-9_-]{1,64}(\/lessons(\/[a-zA-Z0-9_-]{1,64})?)?))?|bookings(\/(services(\/[a-zA-Z0-9_-]{1,64})?|confirmation\/[a-zA-Z0-9_-]{1,64}|details\/[a-zA-Z0-9_-]{1,64}))?|profile(\/(settings|schedule|info\/(about|help|privacy|terms)))?)$/;
+  /^\/(home(\/(live(\/[a-zA-Z0-9_-]{1,64})?|notifications|courses?|service\/[a-zA-Z0-9_-]{1,64}|course\/[a-zA-Z0-9_-]{1,64}|session\/[a-zA-Z0-9_-]{1,64}))?|courses(\/(learning|course\/[a-zA-Z0-9_-]{1,64}(\/lessons(\/[a-zA-Z0-9_-]{1,64})?)?))?|bookings(\/(services(\/[a-zA-Z0-9_-]{1,64})?|confirmation\/[a-zA-Z0-9_-]{1,64}|details\/[a-zA-Z0-9_-]{1,64}))?|profile(\/(settings|schedule|info\/(about|help|privacy|terms)))?|chat)$/;
 
 const SENSITIVE_TEXT_PATTERN =
   /(-----BEGIN|rzp_live_|rzp_test_|zoomStartUrl|zak=|Bearer\s+[A-Za-z0-9._-]{16,})/i;
@@ -57,7 +58,7 @@ interface TargetDevice {
 export interface EnqueueSystemCampaignInput {
   category: NotificationCategory;
   audienceType: NotificationAudienceType;
-  entityType?: 'COURSE' | 'LIVE_SESSION' | 'BOOKING' | null;
+  entityType?: 'COURSE' | 'LIVE_SESSION' | 'BOOKING' | 'CHAT_CONVERSATION' | null;
   entityId?: string | null;
   userIds?: string[];
   title: string;
@@ -150,6 +151,7 @@ export class NotificationDispatcherService implements OnModuleInit, OnModuleDest
     if (entityType === 'LIVE_SESSION' && entityId) return `/home/live/${entityId}`;
     if (entityType === 'COURSE' && entityId) return `/courses/course/${entityId}`;
     if (entityType === 'BOOKING' && entityId) return `/bookings/details/${entityId}`;
+    if (entityType === 'CHAT_CONVERSATION') return '/chat';
 
     switch (category) {
       case 'LIVE_SESSION_ANNOUNCEMENT':
@@ -165,6 +167,8 @@ export class NotificationDispatcherService implements OnModuleInit, OnModuleDest
       case 'BOOKING_RESCHEDULED':
       case 'BOOKING_CANCELLED':
         return '/bookings';
+      case 'SUPPORT_CHAT_REPLY':
+        return '/chat';
       default:
         return '/home/notifications';
     }
@@ -905,16 +909,30 @@ export class NotificationDispatcherService implements OnModuleInit, OnModuleDest
     };
   }
 
+  async getUserUnreadNotificationCount(userId: string): Promise<{ unreadCount: number }> {
+    const unreadRows = await this.prisma.notificationDelivery.findMany({
+      where: {
+        userId,
+        status: 'PROVIDER_ACCEPTED',
+        isRead: false,
+      },
+      distinct: ['campaignId'],
+      select: { campaignId: true },
+    });
+    return { unreadCount: unreadRows.length };
+  }
+
   async getUserNotificationFeed(userId: string, query: UserNotificationFeedQueryDto) {
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;
 
-    const [rows, total] = await Promise.all([
+    const [rows, distinctCampaigns, unreadRows] = await Promise.all([
       this.prisma.notificationDelivery.findMany({
         where: {
           userId,
           status: 'PROVIDER_ACCEPTED',
         },
+        distinct: ['campaignId'],
         orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
         skip: (page - 1) * pageSize,
         take: pageSize,
@@ -934,34 +952,109 @@ export class NotificationDispatcherService implements OnModuleInit, OnModuleDest
           },
         },
       }),
-      this.prisma.notificationDelivery.count({
+      this.prisma.notificationDelivery.findMany({
         where: {
           userId,
           status: 'PROVIDER_ACCEPTED',
         },
+        distinct: ['campaignId'],
+        select: { campaignId: true },
+      }),
+      this.prisma.notificationDelivery.findMany({
+        where: {
+          userId,
+          status: 'PROVIDER_ACCEPTED',
+          isRead: false,
+        },
+        distinct: ['campaignId'],
+        select: { campaignId: true },
       }),
     ]);
 
-    // Deduplicate campaigns if user has multiple devices
-    const seen = new Set<string>();
-    const items = [];
-    for (const row of rows) {
-      if (seen.has(row.campaignId)) continue;
-      seen.add(row.campaignId);
-      items.push({
-        id: row.campaign.id,
-        category: row.campaign.category,
-        title: row.campaign.title,
-        body: row.campaign.body,
-        channelId: row.campaign.channelId,
-        route: row.campaign.route,
-        entityType: row.campaign.entityType,
-        entityId: row.campaign.entityId,
-        receivedAt: row.lastAttemptAt ?? row.createdAt,
-      });
+    const items = rows.map((row) => ({
+      id: row.campaign.id,
+      deliveryId: row.id,
+      category: row.campaign.category,
+      title: row.campaign.title,
+      body: row.campaign.body,
+      channelId: row.campaign.channelId,
+      route: row.campaign.route,
+      entityType: row.campaign.entityType,
+      entityId: row.campaign.entityId,
+      isRead: row.isRead,
+      readAt: row.readAt,
+      receivedAt: row.lastAttemptAt ?? row.createdAt,
+    }));
+
+    return {
+      items,
+      total: distinctCampaigns.length,
+      unreadCount: unreadRows.length,
+      page,
+      pageSize,
+    };
+  }
+
+  async markNotificationAsRead(userId: string, notificationId: string) {
+    const match = await this.prisma.notificationDelivery.findFirst({
+      where: {
+        userId,
+        status: 'PROVIDER_ACCEPTED',
+        OR: [{ campaignId: notificationId }, { id: notificationId }],
+      },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        campaignId: true,
+        isRead: true,
+        readAt: true,
+      },
+    });
+    if (!match) {
+      throw new NotFoundException('Notification not found');
     }
 
-    return { items, total, page, pageSize };
+    const readAt = match.isRead && match.readAt ? match.readAt : new Date();
+    await this.prisma.notificationDelivery.updateMany({
+      where: {
+        userId,
+        campaignId: match.campaignId,
+        status: 'PROVIDER_ACCEPTED',
+        isRead: false,
+      },
+      data: {
+        isRead: true,
+        readAt,
+      },
+    });
+
+    const { unreadCount } = await this.getUserUnreadNotificationCount(userId);
+    return {
+      id: match.campaignId,
+      isRead: true,
+      readAt,
+      unreadCount,
+    };
+  }
+
+  async markAllNotificationsAsRead(userId: string) {
+    const readAt = new Date();
+    const res = await this.prisma.notificationDelivery.updateMany({
+      where: {
+        userId,
+        status: 'PROVIDER_ACCEPTED',
+        isRead: false,
+      },
+      data: {
+        isRead: true,
+        readAt,
+      },
+    });
+    return {
+      updatedCount: res.count,
+      readAt,
+      unreadCount: 0,
+    };
   }
 
   /**
@@ -1274,17 +1367,28 @@ export class NotificationDispatcherService implements OnModuleInit, OnModuleDest
     for (let i = 0; i < sendable.length; i += 500) {
       const chunk = sendable.slice(i, i + 500);
       const messages: FirebaseSendMessage[] = chunk.map(({ deliveryId, device }) => {
+        const isSupportChat = campaign.category === 'SUPPORT_CHAT_REPLY';
         const messageData: Record<string, string> = {
           ...(isAccountSpecific ? {} : baseData),
           notificationId: campaign.id,
           dedupeKey: `camp:${campaign.id}:${deliveryId}`,
           channelId: campaign.channelId,
           type: campaign.category,
-          title: isAccountSpecific ? 'New notification' : campaign.title,
-          body: isAccountSpecific ? 'Open the app to view your update.' : campaign.body,
-          ...(isAccountSpecific
-            ? { targetUserId: device.userId, route: '/home/notifications' }
-            : campaign.route ? { route: campaign.route } : {}),
+          title: isSupportChat
+            ? campaign.title
+            : isAccountSpecific
+              ? 'New notification'
+              : campaign.title,
+          body: isSupportChat
+            ? campaign.body
+            : isAccountSpecific
+              ? 'Open the app to view your update.'
+              : campaign.body,
+          ...(isSupportChat
+            ? { targetUserId: device.userId, route: campaign.route || '/chat', ...(baseData['conversationId'] ? { conversationId: baseData['conversationId'] } : {}), ...(baseData['unreadCount'] ? { unreadCount: baseData['unreadCount'] } : {}) }
+            : isAccountSpecific
+              ? { targetUserId: device.userId, route: '/home/notifications' }
+              : campaign.route ? { route: campaign.route } : {}),
         };
 
         const sendDataOnlyAndroid = isAccountSpecific && device.platform === 'ANDROID';

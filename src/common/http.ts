@@ -92,6 +92,7 @@ export function configureHttp(app: INestApplication, writeLog?: RequestLog, onSe
     app.use('/api/v1/auth', createRateLimiter({ windowMs: 60_000, maxRequests: 60, keyPrefix: 'auth' }));
     app.use('/api/v1/courses', createRateLimiter({ windowMs: 60_000, maxRequests: 120, keyPrefix: 'courses' }));
     app.use('/api/v1/notifications', createRateLimiter({ windowMs: 60_000, maxRequests: 60, keyPrefix: 'notifications' }));
+    app.use('/api/v1/chat', createRateLimiter({ windowMs: 60_000, maxRequests: 120, keyPrefix: 'chat' }));
   }
   app.useGlobalPipes(new ValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true, forbidUnknownValues: true, transformOptions: { enableImplicitConversion: false }, validationError: { target: false, value: false } }));
   app.useGlobalFilters(new SafeExceptionFilter(onServerError));

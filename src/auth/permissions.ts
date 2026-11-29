@@ -25,6 +25,9 @@ export const ADMIN_PERMISSIONS = [
   'audit_logs:read',
   'notifications:read',
   'notifications:send',
+  'chat:read',
+  'chat:reply',
+  'chat:moderate',
 ] as const;
 
 export type AdminPermission = (typeof ADMIN_PERMISSIONS)[number];

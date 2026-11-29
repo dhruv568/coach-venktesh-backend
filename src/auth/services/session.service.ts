@@ -1,7 +1,14 @@
 import { randomBytes, createHash } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
+import { Subject } from 'rxjs';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { Prisma, Session, SessionRevocationReason, User, UserProfile } from '../../generated/prisma/client.js';
+
+export interface SessionRevocationEvent {
+  userId: string;
+  sessionId?: string;
+  reason: SessionRevocationReason;
+}
 
 export interface ValidatedUserSession {
   user: User & { profile: UserProfile | null };
@@ -29,6 +36,9 @@ type SessionDatabaseClient = PrismaService | Prisma.TransactionClient;
 
 @Injectable()
 export class SessionService {
+  private readonly revocationSubject = new Subject<SessionRevocationEvent>();
+  readonly revocationEvents$ = this.revocationSubject.asObservable();
+
   constructor(private readonly database: PrismaService) {}
 
   private hashToken(rawToken: string): string {
@@ -58,6 +68,7 @@ export class SessionService {
       });
     }, { timeout: 10000 });
 
+    this.revocationSubject.next({ userId, reason: 'REPLACED' });
     return { token: rawToken, session };
   }
 
@@ -126,6 +137,7 @@ export class SessionService {
         data: { isActive: false, invalidatedAt: now, invalidationReason: 'SESSION_REVOKED' },
       });
     }
+    this.revocationSubject.next({ userId, sessionId, reason: 'REVOKED' });
     return true;
   }
 
@@ -147,6 +159,7 @@ export class SessionService {
         data: { isActive: false, invalidatedAt: now, invalidationReason: 'LOGOUT' },
       });
     }
+    this.revocationSubject.next({ userId: session.userId, sessionId: session.id, reason: 'LOGOUT' });
     return true;
   }
 
@@ -187,7 +200,14 @@ export class SessionService {
         },
       });
     }
+    if (db === this.database && result.count > 0) {
+      this.revocationSubject.next({ userId, reason });
+    }
     return result.count;
+  }
+
+  notifyRevocation(event: SessionRevocationEvent): void {
+    this.revocationSubject.next(event);
   }
 
   async markSessionReverified(sessionId: string): Promise<Session> {

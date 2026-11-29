@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service.js';
 import type { Prisma } from '../generated/prisma/client.js';
-import { publicCourse, publishedCourse } from './course.select.js';
+import { formatPublicCourse, publicCourse, publishedCourse } from './course.select.js';
 import type { PageQuery, PositionDto, VersionDto } from './course.dto.js';
 import { summarizeProgress } from './progress-summary.js';
 
@@ -39,7 +39,7 @@ export class LearningService {
       const courseIds = entries.map(e => e.courseId);
       const lessons = await tx.lesson.findMany({ where: { courseId: { in: courseIds }, publicationStatus: 'PUBLISHED' }, select: { id: true, title: true, courseId: true, displayOrder: true, durationSeconds: true } });
       const progress = await tx.lessonProgress.findMany({ where: { userId, lesson: { courseId: { in: courseIds }, publicationStatus: 'PUBLISHED' } } });
-      return { items: entries.map(e => ({ enrollment: { id: e.id, accessSource: e.accessSource, enrolledAt: e.enrolledAt }, course: e.course, progress: summarizeProgress(lessons.filter(l => l.courseId === e.courseId), progress) })), total: await tx.enrollment.count({ where }), page: query.page, pageSize: query.pageSize };
+      return { items: entries.map(e => ({ enrollment: { id: e.id, accessSource: e.accessSource, enrolledAt: e.enrolledAt }, course: formatPublicCourse(e.course), progress: summarizeProgress(lessons.filter(l => l.courseId === e.courseId), progress) })), total: await tx.enrollment.count({ where }), page: query.page, pageSize: query.pageSize };
     }, { isolationLevel: 'RepeatableRead' });
   }
   async courseProgress(userId: string, courseId: string) {

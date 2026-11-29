@@ -127,12 +127,26 @@ export class CreateCourseDto {
   @IsString() @MinLength(2) @MaxLength(500) shortDescription!: string;
   @IsString() @MinLength(2) @MaxLength(20000) fullDescription!: string;
   @IsOptional() @IsString() @MaxLength(500) thumbnailReference?: string | null;
+  @IsOptional() @IsString() @MaxLength(500) thumbnailUrl?: string | null;
   @IsString() @MinLength(2) @MaxLength(100) instructorName!: string;
   @IsInt() @Min(0) @Max(100000000) priceMinor!: number;
+  @IsOptional() @IsInt() @Min(0) @Max(100000000) originalPriceMinor?: number | null;
   @IsOptional() @IsString() @Matches(/^[A-Z]{3}$/) currency?: string;
+  @IsOptional() @IsString() @MaxLength(80) validityLabel?: string | null;
+  @IsOptional() @IsInt() @Min(1) @Max(36500) validityDays?: number | null;
+  @IsOptional() @IsString() @MaxLength(80) deliveryLabel?: string | null;
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
+  @IsIn(['RECORDED', 'LIVE', 'HYBRID', 'SELF_PACED'])
+  deliveryMode?: 'RECORDED' | 'LIVE' | 'HYBRID' | 'SELF_PACED' | null;
   @IsOptional() @IsEnum(DifficultyLevel) difficultyLevel?: DifficultyLevel;
   @IsOptional() @IsEnum(CourseVisibility) visibility?: CourseVisibility;
   @IsOptional() @IsBoolean() isFeatured?: boolean;
+  @IsOptional() @IsBoolean() isNew?: boolean;
+  @IsOptional() @IsArray() @ArrayMaxSize(25) @IsString({ each: true }) @MaxLength(240, { each: true })
+  outcomes?: string[];
+  @IsOptional() @IsArray() @ArrayMaxSize(25) @IsString({ each: true }) @MaxLength(240, { each: true })
+  benefits?: string[];
 }
 
 export class UpdateCourseDto {
@@ -141,12 +155,26 @@ export class UpdateCourseDto {
   @IsOptional() @IsString() @MinLength(2) @MaxLength(500) shortDescription?: string;
   @IsOptional() @IsString() @MinLength(2) @MaxLength(20000) fullDescription?: string;
   @IsOptional() @IsString() @MaxLength(500) thumbnailReference?: string | null;
+  @IsOptional() @IsString() @MaxLength(500) thumbnailUrl?: string | null;
   @IsOptional() @IsString() @MinLength(2) @MaxLength(100) instructorName?: string;
   @IsOptional() @IsInt() @Min(0) @Max(100000000) priceMinor?: number;
+  @IsOptional() @IsInt() @Min(0) @Max(100000000) originalPriceMinor?: number | null;
   @IsOptional() @IsString() @Matches(/^[A-Z]{3}$/) currency?: string;
+  @IsOptional() @IsString() @MaxLength(80) validityLabel?: string | null;
+  @IsOptional() @IsInt() @Min(1) @Max(36500) validityDays?: number | null;
+  @IsOptional() @IsString() @MaxLength(80) deliveryLabel?: string | null;
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
+  @IsIn(['RECORDED', 'LIVE', 'HYBRID', 'SELF_PACED'])
+  deliveryMode?: 'RECORDED' | 'LIVE' | 'HYBRID' | 'SELF_PACED' | null;
   @IsOptional() @IsEnum(DifficultyLevel) difficultyLevel?: DifficultyLevel;
   @IsOptional() @IsEnum(CourseVisibility) visibility?: CourseVisibility;
   @IsOptional() @IsBoolean() isFeatured?: boolean;
+  @IsOptional() @IsBoolean() isNew?: boolean;
+  @IsOptional() @IsArray() @ArrayMaxSize(25) @IsString({ each: true }) @MaxLength(240, { each: true })
+  outcomes?: string[];
+  @IsOptional() @IsArray() @ArrayMaxSize(25) @IsString({ each: true }) @MaxLength(240, { each: true })
+  benefits?: string[];
 }
 
 export class UpdatePublicationDto {
@@ -171,6 +199,8 @@ export class CreateLessonDto {
   @IsString() @MinLength(2) @MaxLength(200) title!: string;
   @IsString() @MinLength(1) @MaxLength(10000) description!: string;
   @IsInt() @Min(0) @Max(86400) durationSeconds!: number;
+  @IsOptional() @IsString() @MaxLength(500) thumbnailReference?: string | null;
+  @IsOptional() @IsString() @MaxLength(500) thumbnailUrl?: string | null;
   @IsOptional() @IsBoolean() isPreview?: boolean;
   @IsOptional() @IsEnum(PublicationStatus) publicationStatus?: PublicationStatus;
 }
@@ -180,6 +210,8 @@ export class UpdateLessonDto {
   @IsOptional() @IsString() @MinLength(2) @MaxLength(200) title?: string;
   @IsOptional() @IsString() @MinLength(1) @MaxLength(10000) description?: string;
   @IsOptional() @IsInt() @Min(0) @Max(86400) durationSeconds?: number;
+  @IsOptional() @IsString() @MaxLength(500) thumbnailReference?: string | null;
+  @IsOptional() @IsString() @MaxLength(500) thumbnailUrl?: string | null;
   @IsOptional() @IsBoolean() isPreview?: boolean;
   @IsOptional() @IsEnum(PublicationStatus) publicationStatus?: PublicationStatus;
   @IsOptional() @IsString() @MaxLength(200) videoTitle?: string | null;

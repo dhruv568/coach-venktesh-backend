@@ -1,7 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 import type { PipeTransform } from '@nestjs/common';
 import { Transform, Type } from 'class-transformer';
-import { IsEnum, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
+import { IsBoolean, IsEnum, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
 import { DifficultyLevel } from '../generated/prisma/client.js';
 
 export class PageQuery {
@@ -18,6 +18,9 @@ export class CatalogueQuery extends PageQuery {
   categoryId?: string;
   @IsOptional() @IsEnum(DifficultyLevel)
   difficultyLevel?: DifficultyLevel;
+  @IsOptional() @IsBoolean()
+  @Transform(({ value }: { value: unknown }) => value === 'true' ? true : value === 'false' ? false : value)
+  featured?: boolean;
 }
 export class VersionDto {
   @IsInt() @Min(0) @Max(2147483646)

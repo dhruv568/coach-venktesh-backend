@@ -18,13 +18,14 @@ export type NotificationHookType =
   | 'BOOKING_CONFIRMATION'
   | 'BOOKING_REMINDER'
   | 'BOOKING_RESCHEDULED'
-  | 'BOOKING_CANCELLED';
+  | 'BOOKING_CANCELLED'
+  | 'SUPPORT_CHAT_REPLY';
 
 export interface NotificationHookInput {
   hookType: NotificationHookType;
-  entityType: 'LIVE_SESSION' | 'BOOKING' | 'COURSE';
+  entityType: 'LIVE_SESSION' | 'BOOKING' | 'COURSE' | 'CHAT_CONVERSATION';
   entityId: string;
-  targetAudience: 'ALL_ELIGIBLE' | 'REGISTERED_USERS' | 'BOOKING_OWNER' | 'COURSE_ENROLLED';
+  targetAudience: 'ALL_ELIGIBLE' | 'REGISTERED_USERS' | 'BOOKING_OWNER' | 'COURSE_ENROLLED' | 'CHAT_OWNER';
   title: string;
   body?: string;
   route?: string;
@@ -57,6 +58,7 @@ export class NotificationHooksService {
     let audienceType: NotificationAudienceType = 'ALL_OPTED_IN';
     switch (input.targetAudience) {
       case 'BOOKING_OWNER':
+      case 'CHAT_OWNER':
         audienceType = input.targetUserId ? 'SELECTED_USERS' : 'BOOKING_OWNER';
         break;
       case 'REGISTERED_USERS':
@@ -94,6 +96,8 @@ export class NotificationHooksService {
           return 'Your consultation booking time has been updated.';
         case 'BOOKING_CANCELLED':
           return 'Your consultation booking has been cancelled.';
+        case 'SUPPORT_CHAT_REPLY':
+          return 'You have a new reply from Student Support.';
       }
     })();
 
@@ -147,6 +151,14 @@ export class NotificationHooksService {
           route: input.route ?? null,
           scheduledFor: input.scheduledFor ?? null,
           idempotencyKey: campaignKey,
+          ...(input.hookType === 'SUPPORT_CHAT_REPLY'
+            ? {
+                dataPayload: {
+                  conversationId: String(input.payload['conversationId'] ?? ''),
+                  unreadCount: String(input.payload['unreadCount'] ?? '1'),
+                },
+              }
+            : {}),
         },
         tx,
       );
@@ -411,6 +423,44 @@ export class NotificationHooksService {
           serviceTitle: booking.serviceTitle,
           reason: booking.reason ? booking.reason.slice(0, 200) : null,
         },
+      },
+      tx,
+    );
+  }
+
+  async prepareSupportChatReply(
+    input: {
+      conversationId: string;
+      studentUserId: string;
+      messageId: string;
+      unreadCount: number;
+      isUnreadReminder?: boolean;
+    },
+    tx?: Prisma.TransactionClient,
+  ) {
+    // Generic copy only: never include private chat message content in push payloads.
+    const title = 'Student Support';
+    const body = input.isUnreadReminder
+      ? 'You have unread support messages. Tap to open chat.'
+      : 'You have a new reply from Student Support. Tap to view.';
+
+    return this.emitHook(
+      {
+        hookType: 'SUPPORT_CHAT_REPLY',
+        entityType: 'CHAT_CONVERSATION',
+        entityId: input.conversationId,
+        targetAudience: 'CHAT_OWNER',
+        targetUserId: input.studentUserId,
+        title,
+        body,
+        route: '/chat',
+        payload: {
+          conversationId: input.conversationId,
+          unreadCount: String(Math.max(1, input.unreadCount)),
+        },
+        dedupeKey: input.isUnreadReminder
+          ? `chat_unread:${input.conversationId}:${input.messageId}`
+          : `chat_reply:${input.messageId}`,
       },
       tx,
     );

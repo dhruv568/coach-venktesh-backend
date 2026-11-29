@@ -5,6 +5,9 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Param,
+  ParseUUIDPipe,
+  Patch,
   Post,
   Query,
   Req,
@@ -63,5 +66,40 @@ export class NotificationsController {
     @Query() query: UserNotificationFeedQueryDto,
   ) {
     return this.dispatcher.getUserNotificationFeed(request.user.id, query);
+  }
+
+  @Get('me/unread-count')
+  getMyUnreadCount(@Req() request: AuthenticatedRequest) {
+    return this.dispatcher.getUserUnreadNotificationCount(request.user.id);
+  }
+
+  @Patch('me/read-all')
+  @HttpCode(HttpStatus.OK)
+  markAllReadPatch(@Req() request: AuthenticatedRequest) {
+    return this.dispatcher.markAllNotificationsAsRead(request.user.id);
+  }
+
+  @Post('me/read-all')
+  @HttpCode(HttpStatus.OK)
+  markAllReadPost(@Req() request: AuthenticatedRequest) {
+    return this.dispatcher.markAllNotificationsAsRead(request.user.id);
+  }
+
+  @Patch('me/:notificationId/read')
+  @HttpCode(HttpStatus.OK)
+  markReadPatch(
+    @Req() request: AuthenticatedRequest,
+    @Param('notificationId', ParseUUIDPipe) notificationId: string,
+  ) {
+    return this.dispatcher.markNotificationAsRead(request.user.id, notificationId);
+  }
+
+  @Post('me/:notificationId/read')
+  @HttpCode(HttpStatus.OK)
+  markReadPost(
+    @Req() request: AuthenticatedRequest,
+    @Param('notificationId', ParseUUIDPipe) notificationId: string,
+  ) {
+    return this.dispatcher.markNotificationAsRead(request.user.id, notificationId);
   }
 }

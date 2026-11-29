@@ -215,7 +215,7 @@ export class AdminUsersService {
     dto: UpdateUserStatusDto,
     requestId: string,
   ) {
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('admin_super_admin_guard'))`;
       const target = await tx.user.findUnique({ where: { id: targetUserId } });
       if (!target) throw new NotFoundException('User not found');
@@ -270,6 +270,10 @@ export class AdminUsersService {
         revokedSessionCount,
       };
     });
+    if (result.revokedSessionCount > 0) {
+      this.sessions.notifyRevocation({ userId: targetUserId, reason: 'REVOKED' });
+    }
+    return result;
   }
 
   async revokeUserSessions(actor: User, targetUserId: string, requestId: string) {

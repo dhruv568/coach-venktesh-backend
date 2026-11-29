@@ -14,6 +14,7 @@ import { AdminModule } from './admin/admin.module.js';
 import { MuxModule } from './mux/mux.module.js';
 import { ZoomModule } from './zoom/zoom.module.js';
 import { NotificationsModule } from './notifications/notifications.module.js';
+import { ChatModule } from './chat/chat.module.js';
 
 @Module({
   imports: [
@@ -24,6 +25,7 @@ import { NotificationsModule } from './notifications/notifications.module.js';
       validate: validateEnvironment,
     }),
     NotificationsModule,
+    ChatModule,
     MuxModule,
     ZoomModule,
     RemoteConfigModule,

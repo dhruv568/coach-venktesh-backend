@@ -58,6 +58,11 @@ model User {
   notificationDevices      NotificationDevice[]
   createdCampaigns         NotificationCampaign[]     @relation("CampaignCreatedBy")
   notificationDeliveries   NotificationDelivery[]
+  chatConversation         ChatConversation?          @relation("ChatStudent")
+  assignedChatConversations ChatConversation[]        @relation("ChatAssignedAdmin")
+  sentChatMessages         ChatMessage[]              @relation("ChatMessageSender")
+  chatReportsFiled         ChatReport[]               @relation("ChatReportReporter")
+  chatReportsReviewed      ChatReport[]               @relation("ChatReportReviewer")
 
   @@map("users")
 }
@@ -191,12 +196,19 @@ model Course {
   thumbnailReference String?           @map("thumbnail_reference") @db.VarChar(500)
   instructorName     String            @map("instructor_name") @db.VarChar(100)
   priceMinor         Int               @map("price_minor")
+  originalPriceMinor Int?              @map("original_price_minor")
   currency           String            @default("INR") @db.VarChar(3)
+  validityLabel      String?           @map("validity_label") @db.VarChar(80)
+  validityDays       Int?              @map("validity_days")
+  deliveryLabel      String?           @map("delivery_label") @db.VarChar(80)
+  deliveryMode       String?           @map("delivery_mode") @db.VarChar(40)
   difficultyLevel    DifficultyLevel   @default(BEGINNER) @map("difficulty_level")
   durationSeconds    Int               @map("duration_seconds")
   publicationStatus  PublicationStatus @default(DRAFT) @map("publication_status")
   visibility         CourseVisibility  @default(PUBLIC)
   isFeatured         Boolean           @default(false) @map("is_featured")
+  isNew              Boolean           @default(false) @map("is_new")
+  outcomes           String[]          @default([])
   createdAt          DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt          DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
   category           Category          @relation(fields: [categoryId], references: [id], onDelete: Restrict)
@@ -206,6 +218,7 @@ model Course {
   liveSessions       LiveSession[]
 
   @@index([publicationStatus, categoryId, difficultyLevel, title, id])
+  @@index([isFeatured, publicationStatus, visibility])
   @@map("courses")
 }
 
@@ -233,6 +246,7 @@ model Lesson {
   description           String                @db.Text
   displayOrder          Int                   @map("display_order")
   durationSeconds       Int                   @map("duration_seconds")
+  thumbnailReference    String?               @map("thumbnail_reference") @db.VarChar(500)
   mediaReference        String?               @map("media_reference") @db.VarChar(500)
   mediaProvider         String?               @map("media_provider") @db.VarChar(40)
   muxUploadId           String?               @unique @map("mux_upload_id") @db.VarChar(128)
@@ -600,6 +614,7 @@ enum NotificationCategory {
   BOOKING_RESCHEDULED
   BOOKING_CANCELLED
   SELECTED_USERS
+  SUPPORT_CHAT_REPLY
 }
 
 enum NotificationAudienceType {
@@ -752,6 +767,8 @@ model NotificationDelivery {
   providerErrorMessage String?                    @map("provider_error_message") @db.VarChar(300)
   attemptCount         Int                        @default(0) @map("attempt_count")
   lastAttemptAt        DateTime?                  @map("last_attempt_at") @db.Timestamptz(6)
+  isRead               Boolean                    @default(false) @map("is_read")
+  readAt               DateTime?                  @map("read_at") @db.Timestamptz(6)
   createdAt            DateTime                   @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt            DateTime                   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -761,6 +778,7 @@ model NotificationDelivery {
   device   NotificationDevice?  @relation(fields: [deviceId], references: [id], onDelete: SetNull)
 
   @@index([userId, createdAt(sort: Desc)])
+  @@index([userId, status, isRead, createdAt(sort: Desc)])
   @@index([campaignId, status])
   @@index([jobId, status])
   @@map("notification_deliveries")
@@ -1025,4 +1043,135 @@ model TroubleshootingOperation {
   @@index([actionKey, createdAt(sort: Desc)])
   @@index([actorUserId, createdAt(sort: Desc)])
   @@map("troubleshooting_operations")
+}
+
+enum ChatConversationStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
+}
+
+enum ChatSenderRole {
+  STUDENT
+  SUPPORT_ADMIN
+}
+
+enum ChatMessageType {
+  TEXT
+  IMAGE
+  DOCUMENT
+  VOICE
+  SYSTEM
+}
+
+enum ChatAttachmentScanStatus {
+  PENDING
+  CLEAN
+  INFECTED
+  REJECTED
+}
+
+enum ChatReportStatus {
+  OPEN
+  UNDER_REVIEW
+  ACTION_TAKEN
+  DISMISSED
+}
+
+model ChatConversation {
+  id                    String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  studentUserId         String                 @unique @map("student_user_id") @db.Uuid
+  status                ChatConversationStatus @default(OPEN)
+  assignedAdminId       String?                @map("assigned_admin_id") @db.Uuid
+  studentBlocked        Boolean                @default(false) @map("student_blocked")
+  studentBlockedAt      DateTime?              @map("student_blocked_at") @db.Timestamptz(6)
+  lastMessageAt         DateTime?              @map("last_message_at") @db.Timestamptz(6)
+  lastMessagePreview    String?                @map("last_message_preview") @db.VarChar(160)
+  lastMessageSenderRole ChatSenderRole?        @map("last_message_sender_role")
+  studentUnreadCount    Int                    @default(0) @map("student_unread_count")
+  adminUnreadCount      Int                    @default(0) @map("admin_unread_count")
+  createdAt             DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt             DateTime               @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  student       User          @relation("ChatStudent", fields: [studentUserId], references: [id], onDelete: Restrict)
+  assignedAdmin User?         @relation("ChatAssignedAdmin", fields: [assignedAdminId], references: [id], onDelete: SetNull)
+  messages      ChatMessage[]
+  reports       ChatReport[]
+
+  @@index([status, lastMessageAt(sort: Desc)])
+  @@index([assignedAdminId, status, lastMessageAt(sort: Desc)])
+  @@index([adminUnreadCount, lastMessageAt(sort: Desc)])
+  @@index([lastMessageAt(sort: Desc), id])
+  @@map("chat_conversations")
+}
+
+model ChatMessage {
+  id              String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  conversationId  String          @map("conversation_id") @db.Uuid
+  senderUserId    String          @map("sender_user_id") @db.Uuid
+  senderRole      ChatSenderRole  @map("sender_role")
+  clientMessageId String          @map("client_message_id") @db.VarChar(128)
+  messageType     ChatMessageType @default(TEXT) @map("message_type")
+  textContent     String?         @map("text_content") @db.Text
+  deliveredAt     DateTime?       @map("delivered_at") @db.Timestamptz(6)
+  readAt          DateTime?       @map("read_at") @db.Timestamptz(6)
+  readByUserId    String?         @map("read_by_user_id") @db.Uuid
+  createdAt       DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  conversation ChatConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sender       User             @relation("ChatMessageSender", fields: [senderUserId], references: [id], onDelete: Restrict)
+  attachments  ChatAttachment[]
+  reports      ChatReport[]
+
+  @@unique([conversationId, senderUserId, clientMessageId])
+  @@index([conversationId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([conversationId, senderRole, readAt])
+  @@index([senderUserId, createdAt(sort: Desc)])
+  @@map("chat_messages")
+}
+
+model ChatAttachment {
+  id               String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  messageId        String                   @map("message_id") @db.Uuid
+  storageProvider  String                   @map("storage_provider") @db.VarChar(40)
+  storageKey       String                   @map("storage_key") @db.VarChar(500)
+  originalFileName String                   @map("original_file_name") @db.VarChar(255)
+  mimeType         String                   @map("mime_type") @db.VarChar(100)
+  fileSizeBytes    Int                      @map("file_size_bytes")
+  durationSeconds  Int?                     @map("duration_seconds")
+  scanStatus       ChatAttachmentScanStatus @default(PENDING) @map("scan_status")
+  scannedAt        DateTime?                @map("scanned_at") @db.Timestamptz(6)
+  createdAt        DateTime                 @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  message ChatMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([messageId])
+  @@index([scanStatus])
+  @@map("chat_attachments")
+}
+
+model ChatReport {
+  id               String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  reporterUserId   String           @map("reporter_user_id") @db.Uuid
+  conversationId   String           @map("conversation_id") @db.Uuid
+  messageId        String?          @map("message_id") @db.Uuid
+  reason           String           @db.VarChar(120)
+  details          String?          @db.VarChar(1000)
+  status           ChatReportStatus @default(OPEN)
+  reviewedByUserId String?          @map("reviewed_by_user_id") @db.Uuid
+  reviewedAt       DateTime?        @map("reviewed_at") @db.Timestamptz(6)
+  moderationNotes  String?          @map("moderation_notes") @db.VarChar(1000)
+  createdAt        DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  reporter     User             @relation("ChatReportReporter", fields: [reporterUserId], references: [id], onDelete: Restrict)
+  reviewedBy   User?            @relation("ChatReportReviewer", fields: [reviewedByUserId], references: [id], onDelete: SetNull)
+  conversation ChatConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  message      ChatMessage?     @relation(fields: [messageId], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt(sort: Desc)])
+  @@index([conversationId, createdAt(sort: Desc)])
+  @@index([reporterUserId, createdAt(sort: Desc)])
+  @@map("chat_reports")
 }

@@ -8,6 +8,10 @@ import {
 import type { Prisma, User } from '../generated/prisma/client.js';
 import { PrismaService } from '../database/prisma.service.js';
 import { maskEmail, maskPhone } from '../auth/permissions.js';
+import {
+  defaultMediaStorageProvider,
+  normalizeOptionalHttpsUrl,
+} from '../common/media-storage.js';
 import { MuxService } from '../mux/mux.service.js';
 import { MediaAccessService } from '../courses/media-access.service.js';
 import { NotificationHooksService } from '../notifications/notification-hooks.service.js';
@@ -147,7 +151,64 @@ export class AdminCoursesService {
       this.prisma.course.count({ where }),
     ]);
 
-    return { items, total, page, pageSize };
+    return {
+      items: items.map((c) => this.formatAdminCourse(c)),
+      total,
+      page,
+      pageSize,
+    };
+  }
+
+  private normalizeOutcomes(outcomes?: string[], benefits?: string[]): string[] | undefined {
+    const raw = outcomes ?? benefits;
+    if (raw === undefined) return undefined;
+    return raw.map((s) => s.trim()).filter((s) => s.length > 0).slice(0, 25);
+  }
+
+  private validatePricingAndValidity(
+    priceMinor: number,
+    originalPriceMinor: number | null | undefined,
+    validityDays: number | null | undefined,
+  ): void {
+    if (priceMinor < 0) {
+      throw new BadRequestException('priceMinor must be non-negative');
+    }
+    if (originalPriceMinor !== null && originalPriceMinor !== undefined) {
+      if (originalPriceMinor < 0) {
+        throw new BadRequestException('originalPriceMinor must be non-negative');
+      }
+      if (originalPriceMinor < priceMinor) {
+        throw new BadRequestException('originalPriceMinor cannot be less than priceMinor');
+      }
+    }
+    if (validityDays !== null && validityDays !== undefined) {
+      if (!Number.isInteger(validityDays) || validityDays < 1 || validityDays > 36500) {
+        throw new BadRequestException('validityDays must be between 1 and 36500');
+      }
+    }
+  }
+
+  private formatAdminCourse<
+    T extends { thumbnailReference: string | null; outcomes?: string[] },
+  >(course: T) {
+    const outcomes = Array.isArray(course.outcomes) ? course.outcomes : [];
+    return {
+      ...course,
+      thumbnailUrl: defaultMediaStorageProvider.resolvePublicUrl(course.thumbnailReference),
+      outcomes,
+      benefits: outcomes,
+    };
+  }
+
+  private formatAdminLesson<
+    T extends { thumbnailReference?: string | null; durationSeconds: number },
+  >(lesson: T) {
+    return {
+      ...lesson,
+      thumbnailReference: lesson.thumbnailReference ?? null,
+      thumbnailUrl: defaultMediaStorageProvider.resolvePublicUrl(lesson.thumbnailReference),
+      duration: lesson.durationSeconds,
+    };
   }
 
   async getCourseDetail(courseId: string) {
@@ -166,6 +227,7 @@ export class AdminCoursesService {
             description: true,
             displayOrder: true,
             durationSeconds: true,
+            thumbnailReference: true,
             isPreview: true,
             publicationStatus: true,
             mediaProvider: true,
@@ -195,7 +257,10 @@ export class AdminCoursesService {
       },
     });
     if (!course) throw new NotFoundException('Course not found');
-    return course;
+    return {
+      ...this.formatAdminCourse(course),
+      lessons: course.lessons.map((l) => this.formatAdminLesson(l)),
+    };
   }
 
   async createCourse(actor: User, dto: CreateCourseDto, requestId: string) {
@@ -206,6 +271,13 @@ export class AdminCoursesService {
     if (!category) throw new NotFoundException('Category not found');
     if (existingSlug) throw new ConflictException('Course slug already exists');
 
+    this.validatePricingAndValidity(dto.priceMinor, dto.originalPriceMinor, dto.validityDays);
+    const thumbnailReference = normalizeOptionalHttpsUrl(
+      dto.thumbnailReference ?? dto.thumbnailUrl,
+      'thumbnailReference',
+    );
+    const outcomes = this.normalizeOutcomes(dto.outcomes, dto.benefits) ?? [];
+
     const created = await this.prisma.course.create({
       data: {
         categoryId: dto.categoryId,
@@ -213,15 +285,22 @@ export class AdminCoursesService {
         slug: dto.slug.trim(),
         shortDescription: dto.shortDescription.trim(),
         fullDescription: dto.fullDescription.trim(),
-        thumbnailReference: dto.thumbnailReference?.trim() || null,
+        thumbnailReference,
         instructorName: dto.instructorName.trim(),
         priceMinor: dto.priceMinor,
+        originalPriceMinor: dto.originalPriceMinor ?? null,
         currency: dto.currency ?? 'INR',
+        validityLabel: dto.validityLabel?.trim() || null,
+        validityDays: dto.validityDays ?? null,
+        deliveryLabel: dto.deliveryLabel?.trim() || null,
+        deliveryMode: dto.deliveryMode ?? null,
         difficultyLevel: dto.difficultyLevel ?? 'BEGINNER',
         durationSeconds: 0,
         publicationStatus: 'DRAFT',
         visibility: dto.visibility ?? 'PUBLIC',
         isFeatured: dto.isFeatured ?? false,
+        isNew: dto.isNew ?? false,
+        outcomes,
       },
     });
 
@@ -235,12 +314,16 @@ export class AdminCoursesService {
         title: created.title,
         slug: created.slug,
         priceMinor: created.priceMinor,
+        originalPriceMinor: created.originalPriceMinor,
+        validityDays: created.validityDays,
+        deliveryMode: created.deliveryMode,
+        isNew: created.isNew,
         publicationStatus: created.publicationStatus,
       },
       result: 'SUCCESS',
       requestId,
     });
-    return created;
+    return this.formatAdminCourse(created);
   }
 
   async updateCourse(actor: User, courseId: string, dto: UpdateCourseDto, requestId: string) {
@@ -251,6 +334,20 @@ export class AdminCoursesService {
       if (!cat) throw new NotFoundException('Category not found');
     }
 
+    const effectivePriceMinor = dto.priceMinor ?? existing.priceMinor;
+    const effectiveOriginalPrice =
+      dto.originalPriceMinor !== undefined ? dto.originalPriceMinor : existing.originalPriceMinor;
+    const effectiveValidityDays =
+      dto.validityDays !== undefined ? dto.validityDays : existing.validityDays;
+    this.validatePricingAndValidity(effectivePriceMinor, effectiveOriginalPrice, effectiveValidityDays);
+
+    const rawThumb = dto.thumbnailReference !== undefined ? dto.thumbnailReference : dto.thumbnailUrl;
+    const thumbnailUpdate =
+      rawThumb !== undefined
+        ? { thumbnailReference: normalizeOptionalHttpsUrl(rawThumb, 'thumbnailReference') }
+        : {};
+    const outcomesUpdate = this.normalizeOutcomes(dto.outcomes, dto.benefits);
+
     const updated = await this.prisma.course.update({
       where: { id: courseId },
       data: {
@@ -258,15 +355,20 @@ export class AdminCoursesService {
         ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
         ...(dto.shortDescription !== undefined ? { shortDescription: dto.shortDescription.trim() } : {}),
         ...(dto.fullDescription !== undefined ? { fullDescription: dto.fullDescription.trim() } : {}),
-        ...(dto.thumbnailReference !== undefined
-          ? { thumbnailReference: dto.thumbnailReference?.trim() || null }
-          : {}),
+        ...thumbnailUpdate,
         ...(dto.instructorName !== undefined ? { instructorName: dto.instructorName.trim() } : {}),
         ...(dto.priceMinor !== undefined ? { priceMinor: dto.priceMinor } : {}),
+        ...(dto.originalPriceMinor !== undefined ? { originalPriceMinor: dto.originalPriceMinor } : {}),
         ...(dto.currency !== undefined ? { currency: dto.currency } : {}),
+        ...(dto.validityLabel !== undefined ? { validityLabel: dto.validityLabel?.trim() || null } : {}),
+        ...(dto.validityDays !== undefined ? { validityDays: dto.validityDays } : {}),
+        ...(dto.deliveryLabel !== undefined ? { deliveryLabel: dto.deliveryLabel?.trim() || null } : {}),
+        ...(dto.deliveryMode !== undefined ? { deliveryMode: dto.deliveryMode } : {}),
         ...(dto.difficultyLevel !== undefined ? { difficultyLevel: dto.difficultyLevel } : {}),
         ...(dto.visibility !== undefined ? { visibility: dto.visibility } : {}),
         ...(dto.isFeatured !== undefined ? { isFeatured: dto.isFeatured } : {}),
+        ...(dto.isNew !== undefined ? { isNew: dto.isNew } : {}),
+        ...(outcomesUpdate !== undefined ? { outcomes: outcomesUpdate } : {}),
       },
     });
 
@@ -279,19 +381,27 @@ export class AdminCoursesService {
       previousValues: {
         title: existing.title,
         priceMinor: existing.priceMinor,
+        originalPriceMinor: existing.originalPriceMinor,
+        validityDays: existing.validityDays,
+        deliveryMode: existing.deliveryMode,
         visibility: existing.visibility,
         isFeatured: existing.isFeatured,
+        isNew: existing.isNew,
       },
       updatedValues: {
         title: updated.title,
         priceMinor: updated.priceMinor,
+        originalPriceMinor: updated.originalPriceMinor,
+        validityDays: updated.validityDays,
+        deliveryMode: updated.deliveryMode,
         visibility: updated.visibility,
         isFeatured: updated.isFeatured,
+        isNew: updated.isNew,
       },
       result: 'SUCCESS',
       requestId,
     });
-    return updated;
+    return this.formatAdminCourse(updated);
   }
 
   async setCoursePublication(
@@ -451,6 +561,10 @@ export class AdminCoursesService {
     if (dto.publicationStatus === 'PUBLISHED') {
       throw new BadRequestException('Lessons cannot be published before their video asset is READY');
     }
+    const thumbnailReference = normalizeOptionalHttpsUrl(
+      dto.thumbnailReference ?? dto.thumbnailUrl,
+      'lesson.thumbnailReference',
+    );
     return this.prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`course-lessons:${courseId}`}, 0))`;
       const course = await tx.course.findUnique({ where: { id: courseId } });
@@ -475,6 +589,7 @@ export class AdminCoursesService {
           description: dto.description.trim(),
           displayOrder: (maxOrder?.displayOrder ?? -1) + 1,
           durationSeconds: dto.durationSeconds,
+          thumbnailReference,
           isPreview: dto.isPreview ?? false,
           publicationStatus: dto.publicationStatus ?? 'DRAFT',
         },
@@ -494,7 +609,7 @@ export class AdminCoursesService {
         },
         tx,
       );
-      return created;
+      return this.formatAdminLesson(created);
     });
   }
 
@@ -505,6 +620,12 @@ export class AdminCoursesService {
     dto: UpdateLessonDto,
     requestId: string,
   ) {
+    const rawThumb = dto.thumbnailReference !== undefined ? dto.thumbnailReference : dto.thumbnailUrl;
+    const thumbnailUpdate =
+      rawThumb !== undefined
+        ? { thumbnailReference: normalizeOptionalHttpsUrl(rawThumb, 'lesson.thumbnailReference') }
+        : {};
+
     return this.prisma.$transaction(async (tx) => {
       const existing = await tx.lesson.findFirst({ where: { id: lessonId, courseId } });
       if (!existing) throw new NotFoundException('Lesson not found');
@@ -528,6 +649,7 @@ export class AdminCoursesService {
           ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
           ...(dto.description !== undefined ? { description: dto.description.trim() } : {}),
           ...(dto.durationSeconds !== undefined ? { durationSeconds: dto.durationSeconds } : {}),
+          ...thumbnailUpdate,
           ...(dto.isPreview !== undefined ? { isPreview: dto.isPreview } : {}),
           ...(dto.publicationStatus !== undefined ? { publicationStatus: dto.publicationStatus } : {}),
           ...(dto.videoTitle !== undefined ? { videoTitle: dto.videoTitle?.trim() || null } : {}),
@@ -573,7 +695,7 @@ export class AdminCoursesService {
         },
         tx,
       );
-      return updated;
+      return this.formatAdminLesson(updated);
     });
   }
 
