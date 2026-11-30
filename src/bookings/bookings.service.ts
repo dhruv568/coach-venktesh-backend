@@ -61,7 +61,7 @@ export class BookingsService {
         if (existing.userId !== userId) {
           throw new ConflictException('Idempotency key collision');
         }
-        return existing;
+        return this.sanitizeBookingForUser(existing);
       }
     }
 
@@ -190,7 +190,7 @@ export class BookingsService {
       }
 
       if (booking.status === BookingStatus.CANCELLED) {
-        return booking;
+        return this.sanitizeBookingForUser(booking);
       }
 
       if (booking.status === BookingStatus.COMPLETED || booking.status === BookingStatus.EXPIRED) {

@@ -4,6 +4,7 @@ import {
   Post,
   Body,
   Param,
+  ParseUUIDPipe,
   Query,
   UseGuards,
   Req,
@@ -46,7 +47,7 @@ export class LiveController {
   }
 
   @Get(':sessionId')
-  async getSession(@Param('sessionId') sessionId: string, @Req() req: Request) {
+  async getSession(@Param('sessionId', ParseUUIDPipe) sessionId: string, @Req() req: Request) {
     const userId = await this.resolveOptionalUserId(req);
     return this.liveService.getPublishedSessionById(sessionId, userId);
   }
@@ -55,7 +56,7 @@ export class LiveController {
   @UseGuards(AuthGuard)
   async register(
     @CurrentUser() user: User & { profile: UserProfile | null },
-    @Param('sessionId') sessionId: string,
+    @Param('sessionId', ParseUUIDPipe) sessionId: string,
     @Body() dto: RegisterSessionDto,
   ) {
     return this.liveService.register(user.id, sessionId, dto);
@@ -65,7 +66,7 @@ export class LiveController {
   @UseGuards(AuthGuard)
   async cancelRegistration(
     @CurrentUser() user: User & { profile: UserProfile | null },
-    @Param('sessionId') sessionId: string,
+    @Param('sessionId', ParseUUIDPipe) sessionId: string,
   ) {
     return this.liveService.cancelRegistration(user.id, sessionId);
   }
@@ -74,7 +75,7 @@ export class LiveController {
   @UseGuards(AuthGuard)
   async joinSession(
     @CurrentUser() user: User & { profile: UserProfile | null },
-    @Param('sessionId') sessionId: string,
+    @Param('sessionId', ParseUUIDPipe) sessionId: string,
   ) {
     return this.liveService.joinSession(user.id, sessionId);
   }

@@ -42,7 +42,12 @@ export class AdminDashboardService {
       this.prisma.user.count({ where: { status: 'SUSPENDED' } }),
       this.prisma.course.count(),
       this.prisma.course.count({ where: { publicationStatus: 'PUBLISHED' } }),
-      this.prisma.enrollment.count({ where: { enrollmentStatus: 'ACTIVE' } }),
+      this.prisma.enrollment.count({
+        where: {
+          enrollmentStatus: 'ACTIVE',
+          OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+        },
+      }),
       this.prisma.booking.count({
         where: {
           startAt: { gte: now },
@@ -57,11 +62,22 @@ export class AdminDashboardService {
         },
       }),
       this.prisma.paymentOrder.count(),
-      this.prisma.paymentOrder.count({ where: { status: 'CAPTURED' } }),
+      this.prisma.paymentOrder.count({
+        where: {
+          status: 'CAPTURED',
+          verifiedAt: { not: null },
+          fulfilledAt: { not: null },
+        },
+      }),
       this.prisma.paymentOrder.count({ where: { status: 'FAILED' } }),
       this.prisma.paymentOrder.count({ where: { status: 'RECONCILIATION_REQUIRED' } }),
-      this.prisma.paymentOrder.aggregate({
-        where: { status: 'CAPTURED' },
+      this.prisma.paymentOrder.groupBy({
+        by: ['currency'],
+        where: {
+          status: 'CAPTURED',
+          verifiedAt: { not: null },
+          fulfilledAt: { not: null },
+        },
         _sum: { amountMinor: true },
       }),
       this.audit.list({ page: 1, pageSize: 10 }),
@@ -94,8 +110,13 @@ export class AdminDashboardService {
           capturedOrders,
           failedOrders,
           reconciliationRequiredOrders: reconciliationOrders,
-          capturedVolumeMinor: capturedSum._sum.amountMinor ?? 0,
+          capturedVolumeMinor:
+            capturedSum.find((entry) => entry.currency === 'INR')?._sum.amountMinor ?? 0,
           currency: 'INR',
+          volumeByCurrency: capturedSum.map((entry) => ({
+            currency: entry.currency,
+            amountMinor: entry._sum.amountMinor ?? 0,
+          })),
         },
       },
       health: {

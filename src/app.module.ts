@@ -1,3 +1,4 @@
+import { CommerceModule } from './commerce/commerce.module.js';
 import { PaymentsModule } from './payments/payments.module.js';
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
@@ -29,7 +30,7 @@ import { ChatModule } from './chat/chat.module.js';
     MuxModule,
     ZoomModule,
     RemoteConfigModule,
-    PaymentsModule, CoursesModule,
+    CommerceModule, PaymentsModule, CoursesModule,
     BookingsModule,
     LiveModule,
     ScheduleModule,

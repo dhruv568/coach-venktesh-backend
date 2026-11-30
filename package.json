@@ -24,6 +24,7 @@
     "admin:provision": "npm run build && node dist/admin/provision-super-admin.js"
   },
   "dependencies": {
+    "@apple/app-store-server-library": "^3.1.0",
     "@mux/mux-node": "^15.5.0",
     "@nestjs/common": "12.6.0",
     "@nestjs/config": "12.1.1",
@@ -37,7 +38,9 @@
     "class-validator": "^0.14.2",
     "dotenv": "^17.0.0",
     "firebase-admin": "^14.5.1",
+    "google-auth-library": "^11.3.4",
     "helmet": "^8.0.0",
+    "pdfkit": "^0.21.0",
     "pg": "^8.0.0",
     "razorpay": "^2.9.8",
     "reflect-metadata": "^0.2.2",
@@ -48,6 +51,7 @@
     "@nestjs/testing": "12.6.0",
     "@types/express": "^5.0.0",
     "@types/node": "^24.0.0",
+    "@types/pdfkit": "^0.17.7",
     "@types/pg": "^8.0.0",
     "@types/supertest": "^6.0.0",
     "eslint": "^10.0.0",

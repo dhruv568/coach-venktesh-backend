@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Body, Param, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Body, Param, ParseUUIDPipe, Query, UseGuards } from '@nestjs/common';
 import { BookingsService } from './bookings.service.js';
 import { CreateBookingDto } from './dto/create-booking.dto.js';
 import { CancelBookingDto } from './dto/cancel-booking.dto.js';
@@ -34,7 +34,7 @@ export class BookingsController {
   @Get(':bookingId')
   async getBooking(
     @CurrentUser() user: User & { profile: UserProfile | null },
-    @Param('bookingId') bookingId: string,
+    @Param('bookingId', ParseUUIDPipe) bookingId: string,
   ) {
     return this.bookingsService.getBookingById(user.id, bookingId);
   }
@@ -42,7 +42,7 @@ export class BookingsController {
   @Post(':bookingId/cancel')
   async cancelBooking(
     @CurrentUser() user: User & { profile: UserProfile | null },
-    @Param('bookingId') bookingId: string,
+    @Param('bookingId', ParseUUIDPipe) bookingId: string,
     @Body() dto: CancelBookingDto,
   ) {
     return this.bookingsService.cancelBooking(user.id, bookingId, dto.reason);
@@ -51,7 +51,7 @@ export class BookingsController {
   @Post(':bookingId/reschedule')
   async rescheduleBooking(
     @CurrentUser() user: User & { profile: UserProfile | null },
-    @Param('bookingId') bookingId: string,
+    @Param('bookingId', ParseUUIDPipe) bookingId: string,
     @Body() dto: RescheduleBookingDto,
   ) {
     return this.bookingsService.rescheduleBooking(user.id, bookingId, dto.newStartAt);
@@ -60,7 +60,7 @@ export class BookingsController {
   @Post(':bookingId/join')
   async joinBooking(
     @CurrentUser() user: User & { profile: UserProfile | null },
-    @Param('bookingId') bookingId: string,
+    @Param('bookingId', ParseUUIDPipe) bookingId: string,
   ) {
     return this.bookingsService.joinBooking(user.id, bookingId);
   }

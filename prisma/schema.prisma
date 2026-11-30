@@ -186,6 +186,7 @@ model Category {
 }
 
 model Course {
+  billingProducts BillingProduct[]
   paymentOrders      PaymentOrder[]
   id                 String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   categoryId         String            @map("category_id") @db.Uuid
@@ -312,6 +313,8 @@ model MuxWebhookEvent {
 }
 
 model Enrollment {
+  purchaseOrderId String? @map("purchase_order_id") @db.Uuid
+  expiresAt DateTime? @map("expires_at") @db.Timestamptz(6)
   id               String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userId           String           @map("user_id") @db.Uuid
   courseId         String           @map("course_id") @db.Uuid
@@ -499,6 +502,8 @@ model Booking {
 }
 
 model LiveSession {
+  billingProducts BillingProduct[]
+  reservations SeatReservation[]
   paymentOrders            PaymentOrder[]
   id                       String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   title                    String                @db.VarChar(200)
@@ -838,6 +843,13 @@ enum GatewayStatus {
 }
 
 model PaymentOrder {
+  billingProductId String? @db.Uuid
+  billingProduct BillingProduct? @relation(fields: [billingProductId], references: [id])
+  reservation SeatReservation?
+  receipt PurchaseReceipt?
+  cancelledAt DateTime? @db.Timestamptz(6)
+  validityDaysSnapshot Int?
+  titleSnapshot String? @db.VarChar(200)
   id              String               @id @default(uuid()) @db.Uuid
   userId          String               @db.Uuid
   user            User                 @relation(fields: [userId], references: [id], onDelete: Restrict)
@@ -1174,4 +1186,44 @@ model ChatReport {
   @@index([conversationId, createdAt(sort: Desc)])
   @@index([reporterUserId, createdAt(sort: Desc)])
   @@map("chat_reports")
+}
+
+model BillingProduct {
+  purchaseKind String @default("NON_CONSUMABLE") @db.VarChar(20)
+  id String @id @default(uuid()) @db.Uuid
+  provider String @db.VarChar(30)
+  productId String @db.VarChar(200)
+  courseId String? @db.Uuid
+  liveSessionId String? @db.Uuid
+  amountMinor Int
+  currency String @db.VarChar(3)
+  active Boolean @default(false)
+  course Course? @relation(fields: [courseId], references: [id])
+  liveSession LiveSession? @relation(fields: [liveSessionId], references: [id])
+  orders PaymentOrder[]
+  @@unique([provider, productId])
+}
+model SeatReservation {
+  id String @id @default(uuid()) @db.Uuid
+  orderId String @unique @db.Uuid
+  userId String @db.Uuid
+  sessionId String @db.Uuid
+  expiresAt DateTime @db.Timestamptz(6)
+  status String @default("RESERVED") @db.VarChar(20)
+  order PaymentOrder @relation(fields: [orderId], references: [id])
+  session LiveSession @relation(fields: [sessionId], references: [id])
+  @@index([sessionId, status, expiresAt])
+}
+model PurchaseReceipt {
+  id String @id @default(uuid()) @db.Uuid
+  orderId String @unique @db.Uuid
+  number String @unique @db.VarChar(60)
+  issuedAt DateTime @default(now()) @db.Timestamptz(6)
+  title String @db.VarChar(200)
+  customerLabel String @db.VarChar(100)
+  amountMinor Int
+  currency String @db.VarChar(3)
+  paymentReference String @db.VarChar(200)
+  taxInformation String? @db.VarChar(500)
+  order PaymentOrder @relation(fields: [orderId], references: [id])
 }

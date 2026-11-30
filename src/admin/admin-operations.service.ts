@@ -906,6 +906,19 @@ export class AdminOperationsService {
       existing.publicationStatus !== 'PUBLISHED' && dto.publicationStatus === 'PUBLISHED';
 
     const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('live_session_register_' || ${id}))`;
+      if (startChanged) await tx.seatReservation.updateMany({ where: { sessionId: id, status: 'RESERVED' }, data: { status: 'CANCELLED' } });
+      if (dto.capacity !== undefined) {
+        const [registeredCount, reservedCount] = await Promise.all([
+          tx.liveSessionRegistration.count({ where: { sessionId: id, status: 'REGISTERED' } }),
+          tx.seatReservation.count({ where: { sessionId: id, status: 'RESERVED', expiresAt: { gt: now } } }),
+        ]);
+        if (dto.capacity < registeredCount + reservedCount) {
+          throw new ConflictException(
+            `Cannot reduce capacity below ${registeredCount + reservedCount} confirmed/reserved seats`,
+          );
+        }
+      }
       const next = await tx.liveSession.update({
         where: { id },
         data: {
@@ -1049,6 +1062,10 @@ export class AdminOperationsService {
     const reason = dto.reason?.trim() || 'Cancelled by administrator';
 
     const cancelled = await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('live_session_register_' || ${id}))`;
+      await tx.seatReservation.updateMany({ where: { sessionId: id, status: 'RESERVED' }, data: { status: 'CANCELLED' } });
+      const payments = await tx.paymentTransaction.findMany({ where: { status: 'CAPTURED', order: { liveSessionId: id } } });
+      for (const payment of payments) await tx.paymentRefund.upsert({ where: { transactionId_idempotencyKey: { transactionId: payment.id, idempotencyKey: 'class-cancelled' } }, create: { transactionId: payment.id, idempotencyKey: 'class-cancelled', amountMinor: payment.amountMinor, reason, status: 'REQUESTED' }, update: {} });
       const next = await tx.liveSession.update({
         where: { id },
         data: {
@@ -1549,8 +1566,13 @@ export class AdminOperationsService {
         },
       }),
       this.prisma.paymentOrder.count(),
-      this.prisma.paymentOrder.aggregate({
-        where: { status: 'CAPTURED' },
+      this.prisma.paymentOrder.groupBy({
+        by: ['currency'],
+        where: {
+          status: 'CAPTURED',
+          verifiedAt: { not: null },
+          fulfilledAt: { not: null },
+        },
         _count: { _all: true },
         _sum: { amountMinor: true },
       }),
@@ -1560,6 +1582,9 @@ export class AdminOperationsService {
     ]);
 
     const razorpay = inspectRazorpayConfiguration(this.config);
+    const capturedCount = capturedAgg.reduce((sum, entry) => sum + entry._count._all, 0);
+    const inrCapturedMinor =
+      capturedAgg.find((entry) => entry.currency === 'INR')?._sum.amountMinor ?? 0;
 
     return {
       livePaymentsEnabled: razorpay.liveExecutionAllowed,
@@ -1573,12 +1598,17 @@ export class AdminOperationsService {
       },
       summary: {
         totalOrders: totalAll,
-        capturedCount: capturedAgg._count._all,
+        capturedCount,
         pendingCount,
         failedCount,
         reconciliationRequiredCount: reconCount,
-        capturedVolumeMinor: capturedAgg._sum.amountMinor ?? 0,
+        capturedVolumeMinor: inrCapturedMinor,
         currency: 'INR',
+        volumeByCurrency: capturedAgg.map((entry) => ({
+          currency: entry.currency,
+          count: entry._count._all,
+          amountMinor: entry._sum.amountMinor ?? 0,
+        })),
       },
       items: orders.map((o) => ({
         id: o.id,

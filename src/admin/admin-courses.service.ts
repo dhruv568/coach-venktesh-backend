@@ -143,7 +143,12 @@ export class AdminCoursesService {
             select: {
               lessons: true,
               modules: true,
-              enrollments: { where: { enrollmentStatus: 'ACTIVE' } },
+              enrollments: {
+                where: {
+                  enrollmentStatus: 'ACTIVE',
+                  OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+                },
+              },
             },
           },
         },
@@ -252,7 +257,14 @@ export class AdminCoursesService {
           },
         },
         _count: {
-          select: { enrollments: { where: { enrollmentStatus: 'ACTIVE' } } },
+          select: {
+            enrollments: {
+              where: {
+                enrollmentStatus: 'ACTIVE',
+                OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+              },
+            },
+          },
         },
       },
     });
@@ -879,12 +891,17 @@ export class AdminCoursesService {
       where: { userId_courseId: { userId: targetUser.id, courseId } },
     });
 
+    const now = new Date();
+    const isExpired = existing?.expiresAt != null && existing.expiresAt <= now;
     const enrollment = existing
       ? await this.prisma.enrollment.update({
           where: { id: existing.id },
           data: {
             enrollmentStatus: 'ACTIVE',
-            ...(existing.enrollmentStatus === 'REVOKED' ? { accessSource: 'ADMIN_GRANT' } : {}),
+            expiresAt: null,
+            ...(existing.enrollmentStatus === 'REVOKED' || isExpired
+              ? { accessSource: 'ADMIN_GRANT' }
+              : {}),
           },
         })
       : await this.prisma.enrollment.create({

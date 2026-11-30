@@ -324,7 +324,7 @@ export class TroubleshootingService {
     });
 
     const capturedCourseOrders = await this.prisma.paymentOrder.findMany({
-      where: { purpose: 'COURSE', status: 'CAPTURED', courseId: { not: null } },
+      where: { purpose: 'COURSE', status: 'CAPTURED', verifiedAt: { not: null }, fulfilledAt: { not: null }, courseId: { not: null } },
       select: { id: true, userId: true, courseId: true },
     });
     const enrollments = await this.prisma.enrollment.findMany({
@@ -846,7 +846,7 @@ export class TroubleshootingService {
       }
       case 'reconcile_verified_enrollments': {
         const orders = await this.prisma.paymentOrder.findMany({
-          where: { purpose: 'COURSE', status: 'CAPTURED', courseId: { not: null } },
+          where: { purpose: 'COURSE', status: 'CAPTURED', verifiedAt: { not: null }, fulfilledAt: { not: null }, courseId: { not: null } },
           select: { id: true, userId: true, courseId: true },
         });
         const active = await this.prisma.enrollment.findMany({
@@ -1045,11 +1045,14 @@ export class TroubleshootingService {
     } else if (actionKey === 'reconcile_verified_enrollments') {
       const reconciled = await this.prisma.$transaction(async (tx) => {
         const orders = await tx.paymentOrder.findMany({
-          where: { purpose: 'COURSE', status: 'CAPTURED', courseId: { not: null } },
-          select: { id: true, userId: true, courseId: true },
+          where: { purpose: 'COURSE', status: 'CAPTURED', verifiedAt: { not: null }, fulfilledAt: { not: null }, courseId: { not: null } },
+          select: { id: true, userId: true, courseId: true, validityDaysSnapshot: true, fulfilledAt: true },
         });
         const createdIds: string[] = [];
         for (const order of orders) {
+          const expiresAt = order.validityDaysSnapshot && order.fulfilledAt ? new Date(order.fulfilledAt.getTime() + order.validityDaysSnapshot * 86400000) : null;
+          if (expiresAt && expiresAt <= new Date()) continue;
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`enroll:${order.userId}:${order.courseId}`}, 0))`;
           const existing = await tx.enrollment.findUnique({
             where: { userId_courseId: { userId: order.userId, courseId: order.courseId! } },
           });
@@ -1059,7 +1062,7 @@ export class TroubleshootingService {
                 userId: order.userId,
                 courseId: order.courseId!,
                 enrollmentStatus: 'ACTIVE',
-                accessSource: 'VERIFIED_PURCHASE',
+                accessSource: 'VERIFIED_PURCHASE', purchaseOrderId: order.id, expiresAt,
               },
             });
             createdIds.push(created.id);

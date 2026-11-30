@@ -63,7 +63,7 @@ export class LiveService {
       const enrollment = await tx.enrollment.findUnique({
         where: { userId_courseId: { userId, courseId: session.courseId } },
       });
-      if (enrollment && enrollment.enrollmentStatus === 'ACTIVE') {
+      if (enrollment && enrollment.enrollmentStatus === 'ACTIVE' && (!enrollment.expiresAt || enrollment.expiresAt > new Date())) {
         return { eligible: true, reason: null };
       }
       return { eligible: false, reason: 'Access restricted: Enrolled course students only' };
@@ -75,6 +75,8 @@ export class LiveService {
           userId,
           liveSessionId: session.id,
           purpose: 'LIVE_SESSION',
+          verifiedAt: { not: null },
+          fulfilledAt: { not: null },
           status: 'CAPTURED',
         },
         select: { id: true },
@@ -366,10 +368,15 @@ export class LiveService {
 
       if (!existingRegistration || existingRegistration.status !== RegistrationStatus.REGISTERED) {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('live_session_register_' || ${session.id}))`;
-        const registeredCount = await tx.liveSessionRegistration.count({
-          where: { sessionId: session.id, status: RegistrationStatus.REGISTERED },
-        });
-        if (registeredCount >= session.capacity) {
+        const [registeredCount, reservedByOthers] = await Promise.all([
+          tx.liveSessionRegistration.count({
+            where: { sessionId: session.id, status: RegistrationStatus.REGISTERED },
+          }),
+          tx.seatReservation.count({
+            where: { sessionId: session.id, status: 'RESERVED', expiresAt: { gt: now }, userId: { not: userId } },
+          }),
+        ]);
+        if (registeredCount + reservedByOthers >= session.capacity) {
           throw new ConflictException('This live class has reached maximum attendee capacity');
         }
         await tx.liveSessionRegistration.upsert({
@@ -451,13 +458,23 @@ export class LiveService {
         throw new ForbiddenException(eligibility.reason ?? 'Access restricted');
       }
 
-      // 3. Check capacity under lock
-      const registeredCount = await tx.liveSessionRegistration.count({
-        where: {
-          sessionId,
-          status: RegistrationStatus.REGISTERED,
-        },
-      });
+      // 3. Check capacity under lock (including active checkout seat holds by other users)
+      const [registeredCount, reservedByOthers] = await Promise.all([
+        tx.liveSessionRegistration.count({
+          where: {
+            sessionId,
+            status: RegistrationStatus.REGISTERED,
+          },
+        }),
+        tx.seatReservation.count({
+          where: {
+            sessionId,
+            status: 'RESERVED',
+            expiresAt: { gt: now },
+            userId: { not: userId },
+          },
+        }),
+      ]);
 
       const existingRegistration = await tx.liveSessionRegistration.findUnique({
         where: {
@@ -472,7 +489,7 @@ export class LiveService {
         return existingRegistration;
       }
 
-      if (registeredCount >= session.capacity) {
+      if (registeredCount + reservedByOthers >= session.capacity) {
         throw new ConflictException('This live class has reached maximum attendee capacity');
       }
 

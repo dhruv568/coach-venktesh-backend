@@ -13,7 +13,7 @@ export class LearningService {
     const course = await tx.course.findFirst({ where: { id: courseId, ...publishedCourse }, select: publicCourse });
     if (!course) throw new NotFoundException();
     const enrollment = await tx.enrollment.findUnique({ where: { userId_courseId: { userId, courseId } } });
-    if (enrollment?.enrollmentStatus !== 'ACTIVE') throw new ForbiddenException();
+    if (enrollment?.enrollmentStatus !== 'ACTIVE' || (enrollment.expiresAt && enrollment.expiresAt <= new Date())) throw new ForbiddenException();
     return { course, enrollment };
   }
   async enrollFree(userId: string, courseId: string) {
@@ -34,7 +34,7 @@ export class LearningService {
   async enrollment(userId: string, courseId: string) { return (await this.requireAccess(this.db, userId, courseId)).enrollment; }
   async myCourses(userId: string, query: PageQuery) {
     return this.db.$transaction(async tx => {
-      const where = { userId, enrollmentStatus: 'ACTIVE' as const, course: publishedCourse };
+      const where = { userId, enrollmentStatus: 'ACTIVE' as const, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }], course: publishedCourse };
       const entries = await tx.enrollment.findMany({ where, include: { course: { select: publicCourse } }, orderBy: [{ enrolledAt: 'desc' }, { id: 'asc' }], skip: (query.page - 1) * query.pageSize, take: query.pageSize });
       const courseIds = entries.map(e => e.courseId);
       const lessons = await tx.lesson.findMany({ where: { courseId: { in: courseIds }, publicationStatus: 'PUBLISHED' }, select: { id: true, title: true, courseId: true, displayOrder: true, durationSeconds: true } });

@@ -43,7 +43,7 @@ const ACCOUNT_SPECIFIC_CATEGORIES = new Set<NotificationCategory>([
 ]);
 
 const ROUTE_ALLOWLIST_REGEX =
-  /^\/(home(\/(live(\/[a-zA-Z0-9_-]{1,64})?|notifications|courses?|service\/[a-zA-Z0-9_-]{1,64}|course\/[a-zA-Z0-9_-]{1,64}|session\/[a-zA-Z0-9_-]{1,64}))?|courses(\/(learning|course\/[a-zA-Z0-9_-]{1,64}(\/lessons(\/[a-zA-Z0-9_-]{1,64})?)?))?|bookings(\/(services(\/[a-zA-Z0-9_-]{1,64})?|confirmation\/[a-zA-Z0-9_-]{1,64}|details\/[a-zA-Z0-9_-]{1,64}))?|profile(\/(settings|schedule|info\/(about|help|privacy|terms)))?|chat)$/;
+  /^\/(home(\/(live(\/[a-zA-Z0-9_-]{1,64})?|notifications|courses?|service\/[a-zA-Z0-9_-]{1,64}|course\/[a-zA-Z0-9_-]{1,64}|session\/[a-zA-Z0-9_-]{1,64}))?|courses(\/(learning|course\/[a-zA-Z0-9_-]{1,64}(\/lessons(\/[a-zA-Z0-9_-]{1,64})?)?))?|bookings(\/(services(\/[a-zA-Z0-9_-]{1,64})?|confirmation\/[a-zA-Z0-9_-]{1,64}|details\/[a-zA-Z0-9_-]{1,64}))?|profile(\/(settings|schedule|info\/(about|help|privacy|terms)))?|purchases(\/[a-zA-Z0-9_-]{1,64})?|chat)$/;
 
 const SENSITIVE_TEXT_PATTERN =
   /(-----BEGIN|rzp_live_|rzp_test_|zoomStartUrl|zak=|Bearer\s+[A-Za-z0-9._-]{16,})/i;
