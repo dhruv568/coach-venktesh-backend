@@ -3,6 +3,7 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
+  Logger,
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -35,6 +36,7 @@ import type {
 
 @Injectable()
 export class AdminOperationsService {
+  private readonly logger = new Logger(AdminOperationsService.name);
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
@@ -715,6 +717,12 @@ export class AdminOperationsService {
   }
 
   async createLiveSession(actor: User, dto: AdminCreateLiveSessionDto, requestId: string) {
+    if (dto.accessType === 'PAID' && !(dto.priceMinor && dto.priceMinor > 0)) {
+      throw new BadRequestException('Paid sessions require a positive priceMinor');
+    }
+    if (dto.accessType !== 'PAID' && (dto.priceMinor ?? 0) !== 0) {
+      throw new BadRequestException('Only paid sessions may have a non-zero priceMinor');
+    }
     const startAt = new Date(dto.startAt);
     if (isNaN(startAt.getTime())) throw new BadRequestException('Invalid startAt timestamp');
     const timezone = this.validateTimezone(dto.timezone);
@@ -740,103 +748,120 @@ export class AdminOperationsService {
       dto.createZoomMeeting === true ||
       (dto.mediaProvider === 'zoom' && dto.createZoomMeeting !== false);
 
-    let zoomMeeting: Awaited<ReturnType<ZoomService['createMeeting']>> | null = null;
-    if (wantsZoomMeeting) {
-      zoomMeeting = await this.zoom.createMeeting({
-        topic: dto.title.trim(),
-        startAt,
-        durationMinutes: dto.durationMinutes,
-        timezone,
-        agenda: dto.description.trim(),
-      });
-    }
+    const provisioned: { meeting: Awaited<ReturnType<ZoomService['createMeeting']>> | null } = { meeting: null };
+    try {
+      const created = await this.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${slug}))::text`;
+        if (await tx.liveSession.findUnique({ where: { slug } })) {
+          throw new ConflictException('Live session slug already exists; refresh the list before retrying');
+        }
+        if (wantsZoomMeeting) {
+          provisioned.meeting = await this.zoom.createMeeting({
+            topic: dto.title.trim(),
+            startAt,
+            durationMinutes: dto.durationMinutes,
+            timezone,
+            agenda: dto.description.trim(),
+          });
+        }
 
-    const endAt = new Date(startAt.getTime() + dto.durationMinutes * 60_000);
-    const now = new Date();
+        const zoomMeeting = provisioned.meeting;
+        const endAt = new Date(startAt.getTime() + dto.durationMinutes * 60_000);
+        const now = new Date();
 
-    const created = await this.prisma.$transaction(async (tx) => {
-      const session = await tx.liveSession.create({
-        data: {
-          title: dto.title.trim(),
-          slug,
-          description: dto.description.trim(),
-          thumbnailReference: dto.thumbnailReference?.trim() || null,
-          instructorName: dto.instructorName?.trim() || 'Dr. Venktesh',
-          startAt,
-          endAt,
-          timezone,
-          durationMinutes: dto.durationMinutes,
-          capacity: dto.capacity,
-          accessType: dto.accessType,
-          courseId: dto.courseId ?? null,
-          priceMinor: dto.priceMinor ?? 0,
-          publicationStatus: dto.publicationStatus ?? 'DRAFT',
-          mediaProvider: wantsZoomMeeting ? 'zoom' : (dto.mediaProvider ?? null),
-          ...(zoomMeeting
-            ? {
-                zoomMeetingId: zoomMeeting.id,
-                zoomMeetingUuid: zoomMeeting.uuid ?? null,
-                zoomHostUserId: zoomMeeting.hostId ?? null,
-                zoomJoinUrl: zoomMeeting.joinUrl,
-                zoomStartUrl: zoomMeeting.startUrl ?? null,
-                zoomPasscode: zoomMeeting.password ?? null,
-                zoomMeetingStatus: 'CREATED',
-                zoomLastSyncedAt: now,
-              }
-            : {}),
-        },
-      });
-
-      if (participantIds.length > 0) {
-        await tx.liveSessionParticipant.createMany({
-          data: participantIds.map((userId) => ({
-            sessionId: session.id,
-            userId,
-            grantedByUserId: actor.id,
-          })),
-          skipDuplicates: true,
+        const session = await tx.liveSession.create({
+          data: {
+            title: dto.title.trim(),
+            slug,
+            description: dto.description.trim(),
+            thumbnailReference: dto.thumbnailReference?.trim() || null,
+            instructorName: dto.instructorName?.trim() || 'Dr. Venktesh',
+            startAt,
+            endAt,
+            timezone,
+            durationMinutes: dto.durationMinutes,
+            capacity: dto.capacity,
+            accessType: dto.accessType,
+            courseId: dto.courseId ?? null,
+            priceMinor: dto.priceMinor ?? 0,
+            publicationStatus: dto.publicationStatus ?? 'DRAFT',
+            mediaProvider: wantsZoomMeeting ? 'zoom' : (dto.mediaProvider ?? null),
+            ...(zoomMeeting
+              ? {
+                  zoomMeetingId: zoomMeeting.id,
+                  zoomMeetingUuid: zoomMeeting.uuid ?? null,
+                  zoomHostUserId: zoomMeeting.hostId ?? null,
+                  zoomJoinUrl: zoomMeeting.joinUrl,
+                  zoomStartUrl: zoomMeeting.startUrl ?? null,
+                  zoomPasscode: zoomMeeting.password ?? null,
+                  zoomMeetingStatus: 'CREATED',
+                  zoomLastSyncedAt: now,
+                }
+              : {}),
+          },
         });
-      }
 
-      if (session.publicationStatus === 'PUBLISHED') {
-        await this.notifications.prepareLiveSessionAnnouncement(
+        if (participantIds.length > 0) {
+          await tx.liveSessionParticipant.createMany({
+            data: participantIds.map((userId) => ({
+              sessionId: session.id,
+              userId,
+              grantedByUserId: actor.id,
+            })),
+            skipDuplicates: true,
+          });
+        }
+
+        if (session.publicationStatus === 'PUBLISHED') {
+          await this.notifications.prepareLiveSessionAnnouncement(
+            {
+              id: session.id,
+              title: session.title,
+              startAt: session.startAt,
+              timezone: session.timezone,
+              accessType: session.accessType,
+            },
+            tx,
+          );
+        }
+
+        await this.audit.record(
           {
-            id: session.id,
-            title: session.title,
-            startAt: session.startAt,
-            timezone: session.timezone,
-            accessType: session.accessType,
+            actorUserId: actor.id,
+            actorRole: actor.role,
+            actionType: 'LIVE_SESSION_CREATE',
+            targetResource: 'live_session',
+            targetId: session.id,
+            updatedValues: {
+              title: session.title,
+              startAt: session.startAt,
+              timezone: session.timezone,
+              publicationStatus: session.publicationStatus,
+              accessType: session.accessType,
+              zoomMeetingId: session.zoomMeetingId,
+              eligibleParticipantsCount: participantIds.length,
+            },
+            result: 'SUCCESS',
+            requestId,
           },
           tx,
         );
+
+        return session;
+      }, { timeout: 60000 });
+
+      return this.sanitizeSessionForAdmin(created);
+    } catch (error) {
+      if (provisioned.meeting) {
+        try {
+          await this.zoom.cancelMeeting(provisioned.meeting.id);
+        } catch {
+          this.logger.error({ event: 'zoom_creation_cleanup_failed', meetingId: provisioned.meeting.id, requestId });
+          throw new ServiceUnavailableException('Zoom meeting cleanup failed. Ask an administrator to reconcile the host meeting list before retrying.');
+        }
       }
-
-      await this.audit.record(
-        {
-          actorUserId: actor.id,
-          actorRole: actor.role,
-          actionType: 'LIVE_SESSION_CREATE',
-          targetResource: 'live_session',
-          targetId: session.id,
-          updatedValues: {
-            title: session.title,
-            startAt: session.startAt,
-            timezone: session.timezone,
-            publicationStatus: session.publicationStatus,
-            accessType: session.accessType,
-            zoomMeetingId: session.zoomMeetingId,
-            eligibleParticipantsCount: participantIds.length,
-          },
-          result: 'SUCCESS',
-          requestId,
-        },
-        tx,
-      );
-
-      return session;
-    });
-
-    return this.sanitizeSessionForAdmin(created);
+      throw error;
+    }
   }
 
   async updateLiveSession(

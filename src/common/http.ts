@@ -26,6 +26,7 @@ export type ServerErrorHook = (entry: { statusCode: number; path: string; reques
 
 @Catch()
 export class SafeExceptionFilter implements ExceptionFilter {
+  private readonly logger = new Logger(SafeExceptionFilter.name);
   constructor(private readonly onServerError?: ServerErrorHook) {}
 
   catch(exception: unknown, host: ArgumentsHost): void {
@@ -44,7 +45,7 @@ export class SafeExceptionFilter implements ExceptionFilter {
         ? responseBody.code
         : undefined;
     const code = rawCode && SAFE_AUTH_ERROR_CODES.has(rawCode) ? rawCode : undefined;
-    const message =
+    let message =
       code &&
       typeof responseBody === 'object' &&
       responseBody !== null &&
@@ -52,7 +53,26 @@ export class SafeExceptionFilter implements ExceptionFilter {
       typeof responseBody.message === 'string'
         ? responseBody.message
         : undefined;
+    // Creation failures need actionable feedback, without exposing database or provider payloads.
+    if (!message && request.method === 'POST' && /^\/api\/v1\/admin\/(courses|live-sessions)$/.test(request.path)) {
+      const detail = exception instanceof HttpException ? exception.message : '';
+      if ([400, 404, 409].includes(status) && typeof responseBody === 'object' && responseBody !== null && 'message' in responseBody) {
+        const value = responseBody.message;
+        message = typeof value === 'string' ? value : Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string').join('; ') : undefined;
+      } else if (status === 503) {
+        message = detail.startsWith('Zoom meeting cleanup failed.') ? detail
+          : detail.includes('not configured') || detail.startsWith('Zoom integration is disabled') ? detail
+          : detail.startsWith('Zoom OAuth') ? 'Zoom authentication failed. Check the active Server-to-Server OAuth app and account credentials in Zoom diagnostics.'
+          : detail.startsWith('Zoom') ? 'Zoom could not confirm meeting creation. Check Zoom diagnostics and the host meeting list before retrying.'
+          : undefined;
+      }
+      if (!message && status >= 500) message = 'Creation could not be confirmed. Refresh the list before retrying and provide the request ID to support.';
+    }
     const requestId = response.locals['requestId'] as string | undefined;
+    if (status >= 400 && request.method === 'POST' && /^\/api\/v1\/admin\/(courses|live-sessions)$/.test(request.path)) {
+      const errorCode = typeof exception === 'object' && exception !== null && 'code' in exception && typeof exception.code === 'string' && /^P\d{4}$/.test(exception.code) ? exception.code : undefined;
+      this.logger.warn({ event: 'admin_creation_failed', path: request.path, statusCode: status, requestId, ...(errorCode ? { databaseErrorCode: errorCode } : {}) });
+    }
     if (status >= 500 && this.onServerError) {
       const cleanPath = (request?.path ?? '/unknown').slice(0, 100);
       this.onServerError({ statusCode: status, path: cleanPath, requestId });

@@ -28,6 +28,14 @@ function jsonResponse(body: unknown, status = 200, headers: Record<string, strin
   });
 }
 
+test('Zoom OAuth rejection never calls the meeting endpoint or returns a meeting', async () => {
+  const calls: string[] = [];
+  const transport: ZoomHttpTransport = async (url) => { calls.push(url); return jsonResponse({ reason: 'invalid_client' }, 401); };
+  const service = new ZoomService({} as PrismaService, baseConfig(), {} as AuditService, {} as NotificationHooksService, transport);
+  await assert.rejects(() => service.createMeeting({ topic: 'Test', startAt: new Date(), durationMinutes: 60, timezone: 'UTC' }), /OAuth authentication failed/);
+  assert.deepEqual(calls, ['https://zoom.us/oauth/token']);
+});
+
 test('inspectZoomConfiguration differentiates Not Configured, Degraded, and Healthy without leaking secrets', () => {
   const none = inspectZoomConfiguration(new ConfigService({}));
   assert.equal(none.status, 'Not Configured');

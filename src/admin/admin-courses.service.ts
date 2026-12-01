@@ -290,50 +290,53 @@ export class AdminCoursesService {
     );
     const outcomes = this.normalizeOutcomes(dto.outcomes, dto.benefits) ?? [];
 
-    const created = await this.prisma.course.create({
-      data: {
-        categoryId: dto.categoryId,
-        title: dto.title.trim(),
-        slug: dto.slug.trim(),
-        shortDescription: dto.shortDescription.trim(),
-        fullDescription: dto.fullDescription.trim(),
-        thumbnailReference,
-        instructorName: dto.instructorName.trim(),
-        priceMinor: dto.priceMinor,
-        originalPriceMinor: dto.originalPriceMinor ?? null,
-        currency: dto.currency ?? 'INR',
-        validityLabel: dto.validityLabel?.trim() || null,
-        validityDays: dto.validityDays ?? null,
-        deliveryLabel: dto.deliveryLabel?.trim() || null,
-        deliveryMode: dto.deliveryMode ?? null,
-        difficultyLevel: dto.difficultyLevel ?? 'BEGINNER',
-        durationSeconds: 0,
-        publicationStatus: 'DRAFT',
-        visibility: dto.visibility ?? 'PUBLIC',
-        isFeatured: dto.isFeatured ?? false,
-        isNew: dto.isNew ?? false,
-        outcomes,
-      },
-    });
+    const created = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.course.create({
+        data: {
+          categoryId: dto.categoryId,
+          title: dto.title.trim(),
+          slug: dto.slug.trim(),
+          shortDescription: dto.shortDescription.trim(),
+          fullDescription: dto.fullDescription.trim(),
+          thumbnailReference,
+          instructorName: dto.instructorName.trim(),
+          priceMinor: dto.priceMinor,
+          originalPriceMinor: dto.originalPriceMinor ?? null,
+          currency: dto.currency ?? 'INR',
+          validityLabel: dto.validityLabel?.trim() || null,
+          validityDays: dto.validityDays ?? null,
+          deliveryLabel: dto.deliveryLabel?.trim() || null,
+          deliveryMode: dto.deliveryMode ?? null,
+          difficultyLevel: dto.difficultyLevel ?? 'BEGINNER',
+          durationSeconds: 0,
+          publicationStatus: 'DRAFT',
+          visibility: dto.visibility ?? 'PUBLIC',
+          isFeatured: dto.isFeatured ?? false,
+          isNew: dto.isNew ?? false,
+          outcomes,
+        },
+      });
 
-    await this.audit.record({
-      actorUserId: actor.id,
-      actorRole: actor.role,
-      actionType: 'COURSE_CREATE',
-      targetResource: 'course',
-      targetId: created.id,
-      updatedValues: {
-        title: created.title,
-        slug: created.slug,
-        priceMinor: created.priceMinor,
-        originalPriceMinor: created.originalPriceMinor,
-        validityDays: created.validityDays,
-        deliveryMode: created.deliveryMode,
-        isNew: created.isNew,
-        publicationStatus: created.publicationStatus,
-      },
-      result: 'SUCCESS',
-      requestId,
+      await this.audit.record({
+        actorUserId: actor.id,
+        actorRole: actor.role,
+        actionType: 'COURSE_CREATE',
+        targetResource: 'course',
+        targetId: created.id,
+        updatedValues: {
+          title: created.title,
+          slug: created.slug,
+          priceMinor: created.priceMinor,
+          originalPriceMinor: created.originalPriceMinor,
+          validityDays: created.validityDays,
+          deliveryMode: created.deliveryMode,
+          isNew: created.isNew,
+          publicationStatus: created.publicationStatus,
+        },
+        result: 'SUCCESS',
+        requestId,
+      }, tx);
+      return created;
     });
     return this.formatAdminCourse(created);
   }
