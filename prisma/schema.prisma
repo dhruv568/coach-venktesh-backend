@@ -486,6 +486,7 @@ model Booking {
   zoomMeetingUuid       String?              @map("zoom_meeting_uuid") @db.VarChar(128)
   zoomJoinUrl           String?              @map("zoom_join_url") @db.VarChar(1000)
   zoomStartUrl          String?              @map("zoom_start_url") @db.Text
+  zoomPasscode          String?              @map("zoom_passcode") @db.VarChar(64)
   zoomMeetingStatus     String?              @map("zoom_meeting_status") @db.VarChar(40)
   zoomSyncError         String?              @map("zoom_sync_error") @db.VarChar(300)
   zoomLastSyncedAt      DateTime?            @map("zoom_last_synced_at") @db.Timestamptz(6)
@@ -511,6 +512,8 @@ model LiveSession {
   description              String                @db.Text
   thumbnailReference       String?               @map("thumbnail_reference") @db.VarChar(500)
   instructorName           String                @map("instructor_name") @db.VarChar(100)
+  coachSubtitle            String?               @map("coach_subtitle") @db.VarChar(160)
+  joiningNote              String?               @map("joining_note") @db.VarChar(200)
   startAt                  DateTime              @map("start_at") @db.Timestamptz(6)
   endAt                    DateTime              @map("end_at") @db.Timestamptz(6)
   timezone                 String                @default("Asia/Kolkata") @db.VarChar(64)
@@ -570,12 +573,22 @@ model ZoomWebhookEvent {
   payloadHash    String    @unique @map("payload_hash") @db.VarChar(64)
   zoomMeetingId  String?   @map("zoom_meeting_id") @db.VarChar(64)
   eventTimestamp DateTime? @map("event_timestamp") @db.Timestamptz(6)
+  payload        Json?     @db.JsonB
+  requestId      String?   @map("request_id") @db.VarChar(64)
   status         String    @default("PROCESSED") @db.VarChar(30)
+  attemptCount   Int       @default(0) @map("attempt_count")
+  maxAttempts    Int       @default(5) @map("max_attempts")
+  lockedAt       DateTime? @map("locked_at") @db.Timestamptz(6)
+  lockedBy       String?   @map("locked_by") @db.VarChar(80)
+  lastAttemptAt  DateTime? @map("last_attempt_at") @db.Timestamptz(6)
+  nextRetryAt    DateTime? @map("next_retry_at") @db.Timestamptz(6)
   errorSummary   String?   @map("error_summary") @db.VarChar(300)
+  receivedAt     DateTime  @default(now()) @map("received_at") @db.Timestamptz(6)
   processedAt    DateTime  @default(now()) @map("processed_at") @db.Timestamptz(6)
 
   @@index([eventType, processedAt(sort: Desc)])
   @@index([zoomMeetingId])
+  @@index([status, nextRetryAt])
   @@map("zoom_webhook_events")
 }
 

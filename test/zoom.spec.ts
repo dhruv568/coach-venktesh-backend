@@ -282,7 +282,7 @@ test('ZoomService webhook handles endpoint.url_validation and enforces signature
     () => nowSec * 1000,
   );
 
-  // 1. CRC validation challenge
+  // 1a. Unsigned CRC validation challenge
   const crcBody = Buffer.from(
     JSON.stringify({
       event: 'endpoint.url_validation',
@@ -299,7 +299,70 @@ test('ZoomService webhook handles endpoint.url_validation and enforces signature
     encryptedToken: expectedEncrypted,
   });
 
-  // 2. Reject invalid signature
+  // 1b. Signed CRC validation challenge (Zoom Marketplace standard headers)
+  const signedCrcSig = `v0=${createHmac('sha256', 'whsec_test_secret_123')
+    .update(`v0:${nowSec}:${crcBody.toString('utf8')}`)
+    .digest('hex')}`;
+  const signedCrcRes = await svc.handleWebhook(crcBody, {
+    'x-zm-request-timestamp': String(nowSec),
+    'x-zm-signature': signedCrcSig,
+  });
+  assert.deepEqual(signedCrcRes, crcRes);
+
+  // 1c. Reject signed CRC with invalid signature or orphan timestamp header
+  await assert.rejects(
+    () =>
+      svc.handleWebhook(crcBody, {
+        'x-zm-request-timestamp': String(nowSec),
+        'x-zm-signature': 'v0=badbadbad',
+      }),
+    /Invalid Zoom webhook signature/i,
+  );
+  await assert.rejects(
+    () =>
+      svc.handleWebhook(crcBody, {
+        'x-zm-request-timestamp': String(nowSec),
+      }),
+    /Missing or invalid Zoom webhook signature headers/i,
+  );
+
+  // 1d. Reject HMAC-oracle plainToken payloads on endpoint.url_validation
+  const oracleBody = Buffer.from(
+    JSON.stringify({
+      event: 'endpoint.url_validation',
+      payload: { plainToken: `v0:${nowSec}:{"event":"meeting.deleted"}` },
+    }),
+    'utf8',
+  );
+  await assert.rejects(() => svc.handleWebhook(oracleBody, {}), /Invalid Zoom url_validation plainToken/i);
+
+  // 1e. Support ZOOM_WEBHOOK_SECRET_TOKEN alias when ZOOM_WEBHOOK_SECRET is omitted
+  const aliasSvc = new ZoomService(
+    {} as PrismaService,
+    baseConfig({ ZOOM_WEBHOOK_SECRET: '', ZOOM_WEBHOOK_SECRET_TOKEN: 'whsec_alias_secret_456' }),
+    {} as AuditService,
+    {} as NotificationHooksService,
+    undefined,
+    () => nowSec * 1000,
+  );
+  const aliasRes = await aliasSvc.handleWebhook(crcBody, {});
+  assert.equal(
+    aliasRes.encryptedToken,
+    createHmac('sha256', 'whsec_alias_secret_456').update('qgg8vlvZRS6UYooatFL8Aw').digest('hex'),
+  );
+
+  // 1f. Missing webhook secret fails closed (503)
+  const missingSecretSvc = new ZoomService(
+    {} as PrismaService,
+    baseConfig({ ZOOM_WEBHOOK_SECRET: '' }),
+    {} as AuditService,
+    {} as NotificationHooksService,
+    undefined,
+    () => nowSec * 1000,
+  );
+  await assert.rejects(() => missingSecretSvc.handleWebhook(crcBody, {}), /not configured/i);
+
+  // 2. Reject invalid signature and missing signature headers on regular events
   const eventBody = Buffer.from(
     JSON.stringify({
       event: 'meeting.started',
@@ -316,6 +379,7 @@ test('ZoomService webhook handles endpoint.url_validation and enforces signature
       }),
     /Invalid Zoom webhook signature/i,
   );
+  await assert.rejects(() => svc.handleWebhook(eventBody, {}), /Missing or invalid Zoom webhook signature headers/i);
 
   // 3. Reject stale timestamp (> 300s replay protection)
   const staleTs = nowSec - 600;
@@ -330,4 +394,167 @@ test('ZoomService webhook handles endpoint.url_validation and enforces signature
       }),
     /replay window/i,
   );
+});
+
+test('ZoomService acknowledges promptly within response window when processing stalls and records retryable failures durably', async () => {
+  const nowSec = 1_700_000_000;
+  const rows = new Map<string, Record<string, unknown>>();
+  let mode: 'slow' | 'tx_error' = 'slow';
+
+  const mockPrisma = {
+    zoomWebhookEvent: {
+      createMany: async ({ data }: { data: Array<Record<string, unknown>> }) => {
+        const row = data[0]!;
+        const exists = Array.from(rows.values()).some(
+          (r) => r['eventId'] === row['eventId'] || r['payloadHash'] === row['payloadHash'],
+        );
+        if (exists) return { count: 0 };
+        rows.set(String(row['id']), { ...row });
+        return { count: 1 };
+      },
+      findFirst: async () => null,
+      findUnique: async ({ where }: { where: { id: string } }) => rows.get(where.id) ?? null,
+      updateMany: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+        const row = rows.get(where.id);
+        if (!row) return { count: 0 };
+        row['status'] = data['status'];
+        row['lockedAt'] = data['lockedAt'];
+        row['lockedBy'] = data['lockedBy'];
+        row['lastAttemptAt'] = data['lastAttemptAt'];
+        row['attemptCount'] = Number(row['attemptCount'] ?? 0) + 1;
+        return { count: 1 };
+      },
+      update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+        const row = rows.get(where.id)!;
+        Object.assign(row, data);
+        return row;
+      },
+    },
+    $transaction: async (fn: (tx: unknown) => Promise<unknown>) => {
+      if (mode === 'slow') {
+        await new Promise((resolve) => setTimeout(resolve, 90));
+      } else if (mode === 'tx_error') {
+        throw new Error('Transient database lock timeout');
+      }
+      const tx = {
+        liveSession: { findUnique: async () => null },
+        booking: { findUnique: async () => null },
+        zoomWebhookEvent: {
+          update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+            const row = rows.get(where.id)!;
+            Object.assign(row, data);
+            return row;
+          },
+        },
+      };
+      return fn(tx);
+    },
+  } as unknown as PrismaService;
+
+  const svc = new ZoomService(
+    mockPrisma,
+    baseConfig(),
+    {} as AuditService,
+    {} as NotificationHooksService,
+    undefined,
+    () => nowSec * 1000,
+    undefined,
+    20,
+  );
+
+  // 1. Slow DB processing returns 200 queued ack well inside deadline and completes durably in background
+  const slowRaw = Buffer.from(
+    JSON.stringify({
+      event: 'meeting.started',
+      event_ts: nowSec * 1000,
+      payload: { object: { id: 777111222 } },
+    }),
+    'utf8',
+  );
+  const slowSig = `v0=${createHmac('sha256', 'whsec_test_secret_123')
+    .update(`v0:${nowSec}:${slowRaw.toString('utf8')}`)
+    .digest('hex')}`;
+  const startMs = Date.now();
+  const slowAck = await svc.handleWebhook(slowRaw, {
+    'x-zm-request-timestamp': String(nowSec),
+    'x-zm-signature': slowSig,
+  });
+  const elapsedMs = Date.now() - startMs;
+  assert.ok(elapsedMs < 75, `Expected bounded ack, took ${elapsedMs}ms`);
+  assert.deepEqual(slowAck, {
+    received: true,
+    duplicate: false,
+    queued: true,
+    eventType: 'meeting.started',
+    status: 'PROCESSING',
+  });
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const storedSlow = Array.from(rows.values())[0]!;
+  assert.equal(storedSlow['status'], 'IGNORED');
+
+  // 2. Transient processing failure persists durable RETRY_SCHEDULED row instead of losing event
+  mode = 'tx_error';
+  const errRaw = Buffer.from(
+    JSON.stringify({
+      event: 'meeting.ended',
+      event_ts: (nowSec + 1) * 1000,
+      payload: { object: { id: 777111333 } },
+    }),
+    'utf8',
+  );
+  const errSig = `v0=${createHmac('sha256', 'whsec_test_secret_123')
+    .update(`v0:${nowSec}:${errRaw.toString('utf8')}`)
+    .digest('hex')}`;
+  const errAck = await svc.handleWebhook(errRaw, {
+    'x-zm-request-timestamp': String(nowSec),
+    'x-zm-signature': errSig,
+  });
+  assert.equal(errAck.received, true);
+  assert.equal(errAck.status, 'RETRY_SCHEDULED');
+  const retryRow = Array.from(rows.values()).find((r) => r['eventType'] === 'meeting.ended')!;
+  assert.equal(retryRow['status'], 'RETRY_SCHEDULED');
+  assert.ok(retryRow['nextRetryAt'] instanceof Date);
+});
+
+test('ZoomService signs participant Meeting SDK JWT strictly on backend and fails closed without SDK credentials', () => {
+  const unconfigured = new ZoomService(
+    {} as never,
+    baseConfig({}),
+    {} as never,
+    {} as never,
+  );
+  assert.throws(
+    () => unconfigured.generateMeetingSdkJoinPayload({ meetingIdOrUrl: '98765432100', passcode: '123456', displayName: 'Devotee' }),
+    (err: unknown) => err instanceof Error && err.message.includes('not configured'),
+  );
+
+  const secret = 'sdk_secret_must_never_leak_987654';
+  const configured = new ZoomService(
+    {} as never,
+    baseConfig({
+      ZOOM_MEETING_SDK_KEY: 'sdk_key_public_client_id',
+      ZOOM_MEETING_SDK_SECRET: secret,
+    }),
+    {} as never,
+    {} as never,
+    undefined,
+    () => 1_800_000_000_000,
+  );
+  const payload = configured.generateMeetingSdkJoinPayload({
+    meetingIdOrUrl: '987 6543 2100',
+    passcode: '654321',
+    displayName: 'Ananya',
+    customMeetingTitle: 'Heal Daily',
+  });
+  assert.equal(payload.provider, 'zoom_meeting_sdk');
+  assert.equal(payload.meetingNumber, '98765432100');
+  assert.equal(payload.customMeetingTitle, 'Heal Daily');
+  assert.doesNotMatch(JSON.stringify(payload), new RegExp(secret));
+  const [headerB64, bodyB64, sig] = payload.sdkJwt.split('.');
+  const claims = JSON.parse(Buffer.from(bodyB64!, 'base64url').toString('utf8')) as Record<string, unknown>;
+  assert.equal(claims['sdkKey'], 'sdk_key_public_client_id');
+  assert.equal(claims['mn'], '98765432100');
+  assert.equal(claims['role'], 0);
+  const expectedSig = createHmac('sha256', secret).update(`${headerB64}.${bodyB64}`).digest('base64url');
+  assert.equal(sig, expectedSig);
 });

@@ -32,11 +32,27 @@ export class BookingsService {
     @Optional() private readonly notifications?: NotificationHooksService,
   ) {}
 
-  private sanitizeBookingForUser<T extends Record<string, unknown>>(booking: T): Omit<T, 'zoomStartUrl' | 'zoomSyncError'> {
+  private sanitizeBookingForUser<T extends Record<string, unknown>>(
+    booking: T,
+  ): Omit<
+    T,
+    'zoomStartUrl' | 'zoomSyncError' | 'zoomMeetingId' | 'zoomMeetingUuid' | 'zoomJoinUrl' | 'zoomPasscode'
+  > & { hasZoomMeeting: boolean } {
     const safe = { ...booking };
+    const hasZoomMeeting = Boolean(safe['zoomMeetingId'] || safe['zoomJoinUrl']);
     delete safe['zoomStartUrl'];
     delete safe['zoomSyncError'];
-    return safe as Omit<T, 'zoomStartUrl' | 'zoomSyncError'>;
+    delete safe['zoomMeetingId'];
+    delete safe['zoomMeetingUuid'];
+    delete safe['zoomJoinUrl'];
+    delete safe['zoomPasscode'];
+    return {
+      ...(safe as Omit<
+        T,
+        'zoomStartUrl' | 'zoomSyncError' | 'zoomMeetingId' | 'zoomMeetingUuid' | 'zoomJoinUrl' | 'zoomPasscode'
+      >),
+      hasZoomMeeting,
+    };
   }
 
   async createBooking(userId: string, dto: CreateBookingDto) {
@@ -174,7 +190,7 @@ export class BookingsService {
         );
       }
 
-      return booking;
+      return this.sanitizeBookingForUser(booking);
     });
   }
 
@@ -366,6 +382,7 @@ export class BookingsService {
             where: { id: bookingId },
             data: {
               zoomJoinUrl: synced.joinUrl,
+              ...(synced.password !== undefined ? { zoomPasscode: synced.password } : {}),
               ...(synced.startUrl ? { zoomStartUrl: synced.startUrl } : {}),
               zoomLastSyncedAt: new Date(),
               zoomSyncError: null,
@@ -490,7 +507,10 @@ export class BookingsService {
   async joinBooking(userId: string, bookingId: string) {
     const booking = await this.prisma.booking.findUnique({
       where: { id: bookingId },
-      include: { service: { select: { title: true } } },
+      include: {
+        service: { select: { title: true } },
+        user: { select: { profile: { select: { name: true } } } },
+      },
     });
     if (!booking || booking.userId !== userId) {
       throw new NotFoundException('Booking not found');
@@ -501,20 +521,34 @@ export class BookingsService {
     if (booking.status === BookingStatus.COMPLETED || booking.endAt <= new Date()) {
       throw new BadRequestException('This consultation booking has already ended');
     }
-    if (booking.status !== BookingStatus.CONFIRMED) {
+    if (
+      booking.status !== BookingStatus.CONFIRMED ||
+      (booking.paymentStatus !== BookingPaymentStatus.PAID &&
+        booking.paymentStatus !== BookingPaymentStatus.NOT_REQUIRED)
+    ) {
       throw new BadRequestException('Booking must be confirmed before joining');
     }
-    if (!booking.zoomJoinUrl) {
-      throw new ServiceUnavailableException('Zoom meeting link is not ready for this consultation yet');
+    if (!booking.zoomMeetingId && !booking.zoomJoinUrl) {
+      throw new ServiceUnavailableException({
+        code: 'ZOOM_MEETING_UNAVAILABLE',
+        message: 'Live consultation room is not ready for this booking yet',
+      });
     }
 
-    // Never return zoomStartUrl to booking owner.
+    const sdkAuth = this.zoom.generateMeetingSdkJoinPayload({
+      meetingIdOrUrl: booking.zoomMeetingId ?? booking.zoomJoinUrl,
+      passcode: booking.zoomPasscode,
+      displayName: booking.user?.profile?.name,
+      customMeetingTitle: booking.service.title,
+    });
+
+    // Never return raw joinUrl, zoomStartUrl, or SDK secrets to the user.
     return {
       bookingId: booking.id,
       title: booking.service.title,
       startAt: booking.startAt,
       endAt: booking.endAt,
-      joinUrl: booking.zoomJoinUrl,
+      sdkAuth,
     };
   }
 }

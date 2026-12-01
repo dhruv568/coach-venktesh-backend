@@ -128,7 +128,8 @@ export function validateEnvironment(input: Record<string, unknown>): Environment
     'FIREBASE_ENABLED', 'GOOGLE_APPLICATION_CREDENTIALS',
     'FIREBASE_PROJECT_ID', 'FIREBASE_CLIENT_EMAIL', 'FIREBASE_PRIVATE_KEY',
     'ZOOM_ENABLED', 'ZOOM_ACCOUNT_ID', 'ZOOM_CLIENT_ID', 'ZOOM_CLIENT_SECRET',
-    'ZOOM_HOST_USER_ID', 'ZOOM_WEBHOOK_SECRET',
+    'ZOOM_HOST_USER_ID', 'ZOOM_WEBHOOK_SECRET', 'ZOOM_WEBHOOK_SECRET_TOKEN',
+    'ZOOM_MEETING_SDK_KEY', 'ZOOM_MEETING_SDK_SECRET', 'ZOOM_SDK_KEY', 'ZOOM_SDK_SECRET',
   ]) {
     if (typeof input[key] === 'string') Object.assign(env, { [key]: input[key] });
   }

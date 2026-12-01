@@ -1,4 +1,4 @@
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   BadRequestException,
   Inject,
@@ -7,8 +7,11 @@ import {
   Optional,
   ServiceUnavailableException,
   UnauthorizedException,
+  type OnModuleDestroy,
+  type OnModuleInit,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import type { Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../database/prisma.service.js';
 import { AuditService } from '../admin/audit.service.js';
 import { NotificationHooksService } from '../notifications/notification-hooks.service.js';
@@ -17,6 +20,7 @@ import { inspectZoomConfiguration, readZoomConfig, type ZoomConfigValues } from 
 export const ZOOM_HTTP_TRANSPORT = Symbol('ZOOM_HTTP_TRANSPORT');
 export const ZOOM_CLOCK = Symbol('ZOOM_CLOCK');
 export const ZOOM_REQUEST_TIMEOUT_MS = Symbol('ZOOM_REQUEST_TIMEOUT_MS');
+export const ZOOM_WEBHOOK_ACK_DEADLINE_MS = Symbol('ZOOM_WEBHOOK_ACK_DEADLINE_MS');
 
 export type ZoomHttpTransport = (url: string, init: RequestInit) => Promise<Response>;
 
@@ -58,16 +62,25 @@ interface CachedToken {
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+const DEFAULT_WEBHOOK_ACK_DEADLINE_MS = 1_500;
+const WEBHOOK_WORKER_INTERVAL_MS = 15_000;
+const WEBHOOK_STALE_LOCK_MS = 120_000;
+const WEBHOOK_MAX_ATTEMPTS = 5;
 const TOKEN_REFRESH_BUFFER_MS = 60_000;
 const WEBHOOK_REPLAY_WINDOW_SECONDS = 300;
 const MAX_RETRY_AFTER_MS = 1_500;
 
 @Injectable()
-export class ZoomService {
+export class ZoomService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(ZoomService.name);
   private readonly transport: ZoomHttpTransport;
   private readonly nowMs: () => number;
   private readonly timeoutMs: number;
+  private readonly webhookAckDeadlineMs: number;
+  private readonly workerId = `zoom-wh-${randomUUID().slice(0, 8)}`;
+  private workerTimer: ReturnType<typeof setInterval> | null = null;
+  private startupRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+  private webhookTickRunning = false;
   private cachedToken: CachedToken | null = null;
   private inFlightToken: { cacheKey: string; promise: Promise<string> } | null = null;
 
@@ -79,10 +92,48 @@ export class ZoomService {
     @Optional() @Inject(ZOOM_HTTP_TRANSPORT) transport?: ZoomHttpTransport,
     @Optional() @Inject(ZOOM_CLOCK) clock?: () => number,
     @Optional() @Inject(ZOOM_REQUEST_TIMEOUT_MS) timeoutMs?: number,
+    @Optional() @Inject(ZOOM_WEBHOOK_ACK_DEADLINE_MS) webhookAckDeadlineMs?: number,
   ) {
     this.transport = transport ?? ((url, init) => fetch(url, init));
     this.nowMs = clock ?? (() => Date.now());
     this.timeoutMs = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS;
+    this.webhookAckDeadlineMs =
+      typeof webhookAckDeadlineMs === 'number' && webhookAckDeadlineMs > 0
+        ? webhookAckDeadlineMs
+        : DEFAULT_WEBHOOK_ACK_DEADLINE_MS;
+  }
+
+  onModuleInit(): void {
+    if (process.env['NODE_ENV'] !== 'test') {
+      this.startWebhookWorker();
+      this.startupRecoveryTimer = setTimeout(() => {
+        void this.runWebhookWorkerTick();
+      }, 1_000);
+      this.startupRecoveryTimer.unref?.();
+    }
+  }
+
+  onModuleDestroy(): void {
+    this.stopWebhookWorker();
+  }
+
+  startWebhookWorker(intervalMs = WEBHOOK_WORKER_INTERVAL_MS): void {
+    if (this.workerTimer) return;
+    this.workerTimer = setInterval(() => {
+      void this.runWebhookWorkerTick();
+    }, intervalMs);
+    this.workerTimer.unref?.();
+  }
+
+  stopWebhookWorker(): void {
+    if (this.startupRecoveryTimer) {
+      clearTimeout(this.startupRecoveryTimer);
+      this.startupRecoveryTimer = null;
+    }
+    if (this.workerTimer) {
+      clearInterval(this.workerTimer);
+      this.workerTimer = null;
+    }
   }
 
   getConfigInspection() {
@@ -457,11 +508,15 @@ export class ZoomService {
     rawBody: Buffer,
     headers: Record<string, string | string[] | undefined>,
     webhookSecret: string,
+    requestId = 'zoom-webhook',
   ): { timestampSec: number } {
     const signature = this.headerValue(headers, 'x-zm-signature');
     const timestampRaw = this.headerValue(headers, 'x-zm-request-timestamp');
 
     if (!signature || !timestampRaw || !/^\d{9,13}$/.test(timestampRaw)) {
+      this.logger.warn(
+        JSON.stringify({ event: 'zoom_webhook_rejected', reason: 'missing_or_malformed_headers', requestId }),
+      );
       throw new UnauthorizedException('Missing or invalid Zoom webhook signature headers');
     }
 
@@ -470,19 +525,59 @@ export class ZoomService {
       : Number(timestampRaw);
     const nowSec = Math.floor(this.nowMs() / 1000);
     if (!Number.isFinite(timestampSec) || Math.abs(nowSec - timestampSec) > WEBHOOK_REPLAY_WINDOW_SECONDS) {
+      this.logger.warn(
+        JSON.stringify({ event: 'zoom_webhook_rejected', reason: 'outside_replay_window', requestId }),
+      );
       throw new UnauthorizedException('Zoom webhook timestamp is outside the allowed replay window');
     }
 
-    const message = `v0:${timestampRaw}:${rawBody.toString('utf8')}`;
-    const expected = `v0=${createHmac('sha256', webhookSecret).update(message).digest('hex')}`;
+    const messagePrefix = Buffer.from(`v0:${timestampRaw}:`, 'utf8');
+    const expected = `v0=${createHmac('sha256', webhookSecret).update(messagePrefix).update(rawBody).digest('hex')}`;
+    const normalizedSignature = /^v0=[0-9a-f]{64}$/i.test(signature)
+      ? `v0=${signature.slice(3).toLowerCase()}`
+      : signature;
 
-    const actualBuf = Buffer.from(signature, 'utf8');
+    const actualBuf = Buffer.from(normalizedSignature, 'utf8');
     const expectedBuf = Buffer.from(expected, 'utf8');
     if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
+      this.logger.warn(
+        JSON.stringify({ event: 'zoom_webhook_rejected', reason: 'invalid_signature', requestId }),
+      );
       throw new UnauthorizedException('Invalid Zoom webhook signature');
     }
 
     return { timestampSec };
+  }
+
+  private sanitizeWebhookPayload(
+    eventType: string,
+    eventTsRaw: number,
+    obj: Record<string, unknown>,
+  ): Prisma.InputJsonValue {
+    const safeObject: Record<string, unknown> = {};
+    for (const key of ['id', 'uuid', 'start_time', 'duration', 'topic', 'timezone', 'status'] as const) {
+      const value = obj[key];
+      if (value !== undefined && value !== null) {
+        safeObject[key] = value;
+      }
+    }
+    return {
+      event: eventType,
+      event_ts: eventTsRaw,
+      payload: {
+        object: safeObject,
+      },
+    } as Prisma.InputJsonValue;
+  }
+
+  private extractStoredObject(payload: unknown): Record<string, unknown> {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return {};
+    const top = payload as Record<string, unknown>;
+    const inner = top['payload'];
+    if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return {};
+    const obj = (inner as Record<string, unknown>)['object'];
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+    return obj as Record<string, unknown>;
   }
 
   async handleWebhook(
@@ -490,14 +585,31 @@ export class ZoomService {
     headers: Record<string, string | string[] | undefined>,
     requestId = 'zoom-webhook',
   ) {
+    if (!rawBody || rawBody.length === 0) {
+      throw new BadRequestException('Raw request body is required for Zoom webhook verification');
+    }
+
     const cfg = readZoomConfig(this.config);
     if (!cfg.webhookSecret) {
+      this.logger.warn(JSON.stringify({ event: 'zoom_webhook_secret_missing', requestId }));
       throw new ServiceUnavailableException('Zoom webhook secret is not configured');
+    }
+
+    // Verify signature prior to JSON parsing whenever signature headers are supplied.
+    const hasSigHeader = Boolean(this.headerValue(headers, 'x-zm-signature'));
+    const hasTsHeader = Boolean(this.headerValue(headers, 'x-zm-request-timestamp'));
+    let verifiedTimestampSec: number | null = null;
+    if (hasSigHeader || hasTsHeader) {
+      verifiedTimestampSec = this.verifyWebhookSignature(rawBody, headers, cfg.webhookSecret, requestId).timestampSec;
     }
 
     let body: Record<string, unknown>;
     try {
-      body = JSON.parse(rawBody.toString('utf8')) as Record<string, unknown>;
+      const parsed = JSON.parse(rawBody.toString('utf8')) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Zoom webhook payload must be a JSON object');
+      }
+      body = parsed as Record<string, unknown>;
     } catch {
       throw new BadRequestException('Invalid Zoom webhook JSON payload');
     }
@@ -508,18 +620,19 @@ export class ZoomService {
     }
 
     const payload =
-      typeof body['payload'] === 'object' && body['payload'] !== null
+      typeof body['payload'] === 'object' && body['payload'] !== null && !Array.isArray(body['payload'])
         ? (body['payload'] as Record<string, unknown>)
         : {};
 
-    // Endpoint URL validation challenge (CRC)
+    // Endpoint URL validation challenge (CRC): purely in-memory HMAC-SHA256 for sub-second response.
     if (eventType === 'endpoint.url_validation') {
-      const hasSigHeader = Boolean(this.headerValue(headers, 'x-zm-signature'));
-      if (hasSigHeader) {
-        this.verifyWebhookSignature(rawBody, headers, cfg.webhookSecret);
-      }
       const plainToken = typeof payload['plainToken'] === 'string' ? payload['plainToken'] : '';
-      if (!plainToken || plainToken.length > 256) {
+      if (
+        !plainToken ||
+        plainToken.length > 256 ||
+        !/^[A-Za-z0-9._+/=-]{1,256}$/.test(plainToken) ||
+        plainToken.startsWith('v0:')
+      ) {
         throw new BadRequestException('Invalid Zoom url_validation plainToken');
       }
       const encryptedToken = createHmac('sha256', cfg.webhookSecret)
@@ -531,152 +644,344 @@ export class ZoomService {
       };
     }
 
-    const { timestampSec } = this.verifyWebhookSignature(rawBody, headers, cfg.webhookSecret);
+    const timestampSec = verifiedTimestampSec ??
+      this.verifyWebhookSignature(rawBody, headers, cfg.webhookSecret, requestId).timestampSec;
 
     const payloadHash = createHash('sha256').update(rawBody).digest('hex');
     const obj =
-      typeof payload['object'] === 'object' && payload['object'] !== null
+      typeof payload['object'] === 'object' && payload['object'] !== null && !Array.isArray(payload['object'])
         ? (payload['object'] as Record<string, unknown>)
         : {};
     const zoomMeetingId =
       obj['id'] !== undefined && obj['id'] !== null && String(obj['id']).trim().length > 0
-        ? String(obj['id']).trim()
-        : null;
-    const zoomMeetingUuid =
-      typeof obj['uuid'] === 'string' && obj['uuid'].trim().length > 0
-        ? obj['uuid'].trim()
+        ? String(obj['id']).trim().slice(0, 64)
         : null;
     const trackingId = this.headerValue(headers, 'x-zm-trackingid');
-    const eventTsRaw = typeof body['event_ts'] === 'number' ? body['event_ts'] : timestampSec * 1000;
-    const eventTimestamp = Number.isFinite(eventTsRaw) ? new Date(eventTsRaw) : new Date(timestampSec * 1000);
+    const eventTsRaw = typeof body['event_ts'] === 'number' && Number.isFinite(body['event_ts'])
+      ? body['event_ts']
+      : timestampSec * 1000;
+    const eventTimestamp = new Date(eventTsRaw);
     const eventId = trackingId
       ? trackingId.slice(0, 128)
-      : `${eventType}:${eventTsRaw}:${zoomMeetingId ?? 'none'}:${payloadHash.slice(0, 16)}`;
+      : `${eventType}:${eventTsRaw}:${zoomMeetingId ?? 'none'}:${payloadHash.slice(0, 16)}`.slice(0, 128);
+    const now = new Date(this.nowMs());
+    const rowId = randomUUID();
 
-    return this.prisma.$transaction(async (tx) => {
-      const duplicate = await tx.zoomWebhookEvent.findFirst({
-        where: { OR: [{ eventId }, { payloadHash }] },
+    if (typeof this.prisma.zoomWebhookEvent?.createMany !== 'function') {
+      throw new ServiceUnavailableException('Zoom webhook persistence store is unavailable');
+    }
+
+    let insertedCount = 0;
+    try {
+      const inserted = await this.prisma.zoomWebhookEvent.createMany({
+        data: [
+          {
+            id: rowId,
+            eventId,
+            eventType: eventType.slice(0, 80),
+            payloadHash,
+            zoomMeetingId,
+            eventTimestamp,
+            payload: this.sanitizeWebhookPayload(eventType, eventTsRaw, obj),
+            requestId: requestId.slice(0, 64),
+            status: 'PENDING',
+            attemptCount: 0,
+            maxAttempts: WEBHOOK_MAX_ATTEMPTS,
+            nextRetryAt: now,
+            receivedAt: now,
+            processedAt: now,
+          },
+        ],
+        skipDuplicates: true,
       });
-      if (duplicate) {
-        return { received: true, duplicate: true, eventType };
+      insertedCount = inserted.count;
+    } catch {
+      this.logger.warn(
+        JSON.stringify({ event: 'zoom_webhook_enqueue_failed', eventType, eventId, requestId }),
+      );
+      throw new ServiceUnavailableException('Unable to persist Zoom webhook event');
+    }
+
+    if (insertedCount === 0) {
+      const existing = await this.prisma.zoomWebhookEvent
+        .findFirst({
+          where: { OR: [{ eventId }, { payloadHash }] },
+          select: { id: true, status: true },
+        })
+        .catch(() => null);
+      if (existing && (existing.status === 'PENDING' || existing.status === 'RETRY_SCHEDULED')) {
+        void this.processWebhookEventById(existing.id).catch(() => {});
+      }
+      return { received: true, duplicate: true, eventType };
+    }
+
+    // Bound inline processing so Zoom always receives HTTP 200 well inside its 3-second window.
+    const processPromise = this.processWebhookEventById(rowId);
+    let ackTimer: ReturnType<typeof setTimeout> | undefined;
+    const raceResult = await Promise.race([
+      processPromise.then((res) => ({ timedOut: false as const, res })),
+      new Promise<{ timedOut: true }>((resolve) => {
+        ackTimer = setTimeout(() => resolve({ timedOut: true }), this.webhookAckDeadlineMs);
+        ackTimer.unref?.();
+      }),
+    ]);
+    if (ackTimer) clearTimeout(ackTimer);
+
+    if (raceResult.timedOut) {
+      void processPromise.catch(() => {});
+      this.logger.warn(
+        JSON.stringify({ event: 'zoom_webhook_async_ack', eventType, eventId, requestId }),
+      );
+      return {
+        received: true,
+        duplicate: false,
+        queued: true,
+        eventType,
+        status: 'PROCESSING',
+      };
+    }
+
+    return {
+      received: true,
+      duplicate: false,
+      eventType,
+      status: raceResult.res?.status ?? 'PROCESSED',
+    };
+  }
+
+  async processWebhookEventById(
+    id: string,
+  ): Promise<{ status: 'PROCESSED' | 'IGNORED' | 'RETRY_SCHEDULED' | 'FAILED' } | null> {
+    if (typeof this.prisma.zoomWebhookEvent?.updateMany !== 'function') {
+      return null;
+    }
+
+    const claimNow = new Date(this.nowMs());
+    const claimed = await this.prisma.zoomWebhookEvent.updateMany({
+      where: {
+        id,
+        status: { in: ['PENDING', 'RETRY_SCHEDULED'] },
+        OR: [{ nextRetryAt: null }, { nextRetryAt: { lte: claimNow } }],
+      },
+      data: {
+        status: 'PROCESSING',
+        lockedAt: claimNow,
+        lockedBy: this.workerId,
+        lastAttemptAt: claimNow,
+        attemptCount: { increment: 1 },
+      },
+    });
+    if (claimed.count === 0) return null;
+
+    const row = await this.prisma.zoomWebhookEvent.findUnique({ where: { id } });
+    if (!row) return null;
+
+    try {
+      const processed = await this.prisma.$transaction(
+        async (tx) => this.applyWebhookEventTx(tx, row),
+        { timeout: 8_000 },
+      );
+      return { status: processed.status };
+    } catch (err) {
+      const failNow = new Date(this.nowMs());
+      const errorSummary = err instanceof Error ? err.message.slice(0, 280) : 'Zoom webhook processing failed';
+      const nextStatus: 'RETRY_SCHEDULED' | 'FAILED' =
+        row.attemptCount < row.maxAttempts ? 'RETRY_SCHEDULED' : 'FAILED';
+      const backoffMs = Math.min(300_000, 15_000 * Math.pow(2, Math.max(0, row.attemptCount - 1)));
+
+      this.logger.warn(
+        JSON.stringify({
+          event: 'zoom_webhook_processing_error',
+          eventId: row.eventId,
+          eventType: row.eventType,
+          attemptCount: row.attemptCount,
+          nextStatus,
+          requestId: row.requestId ?? 'zoom-webhook',
+        }),
+      );
+
+      await this.prisma.zoomWebhookEvent
+        .update({
+          where: { id: row.id },
+          data: {
+            status: nextStatus,
+            errorSummary,
+            lockedAt: null,
+            lockedBy: null,
+            nextRetryAt: nextStatus === 'RETRY_SCHEDULED' ? new Date(failNow.getTime() + backoffMs) : null,
+          },
+        })
+        .catch(() => {});
+
+      if (nextStatus === 'FAILED' && typeof this.prisma.systemOperationEvent?.create === 'function') {
+        await this.prisma.systemOperationEvent
+          .create({
+            data: {
+              category: 'INTEGRATION',
+              operationName: 'ZOOM_WEBHOOK_PROCESSING',
+              status: 'FAILED',
+              sanitizedMessage: `Zoom webhook ${row.eventType} failed after ${row.attemptCount} attempts`,
+              metadata: {
+                zoomWebhookEventId: row.id,
+                eventType: row.eventType,
+                zoomMeetingId: row.zoomMeetingId,
+              },
+              requestId: row.requestId ?? null,
+            },
+          })
+          .catch(() => {});
       }
 
-      const now = new Date(this.nowMs());
-      let status: 'PROCESSED' | 'IGNORED' = 'PROCESSED';
-      const errorSummary: string | null = null;
-      let syncedTargetId: string | null = null;
-      let syncedResource = 'zoom_webhook';
+      return { status: nextStatus };
+    }
+  }
 
-      const session = zoomMeetingId
-        ? await tx.liveSession.findUnique({ where: { zoomMeetingId } })
+  private async applyWebhookEventTx(
+    tx: Prisma.TransactionClient,
+    row: {
+      id: string;
+      eventType: string;
+      zoomMeetingId: string | null;
+      payload: unknown;
+      requestId: string | null;
+    },
+  ): Promise<{ status: 'PROCESSED' | 'IGNORED' }> {
+    const now = new Date(this.nowMs());
+    const eventType = row.eventType;
+    const zoomMeetingId = row.zoomMeetingId;
+    const obj = this.extractStoredObject(row.payload);
+    const zoomMeetingUuid =
+      typeof obj['uuid'] === 'string' && obj['uuid'].trim().length > 0
+        ? obj['uuid'].trim().slice(0, 128)
         : null;
-      const booking = !session && zoomMeetingId
-        ? await tx.booking.findUnique({ where: { zoomMeetingId } })
+
+    let status: 'PROCESSED' | 'IGNORED' = 'PROCESSED';
+    let syncedTargetId: string | null = null;
+    let syncedResource = 'zoom_webhook';
+
+    const session = zoomMeetingId
+      ? await tx.liveSession.findUnique({ where: { zoomMeetingId } })
+      : null;
+    const booking = !session && zoomMeetingId
+      ? await tx.booking.findUnique({ where: { zoomMeetingId } })
+      : null;
+
+    if (eventType === 'meeting.started') {
+      if (
+        session &&
+        session.sessionStatus !== 'COMPLETED' &&
+        session.sessionStatus !== 'CANCELLED' &&
+        session.zoomMeetingStatus !== 'ENDED' &&
+        session.zoomMeetingStatus !== 'CANCELLED'
+      ) {
+        syncedTargetId = session.id;
+        syncedResource = 'live_session';
+        await tx.liveSession.update({
+          where: { id: session.id },
+          data: {
+            ...(session.sessionStatus === 'SCHEDULED' ? { sessionStatus: 'LIVE' } : {}),
+            zoomMeetingStatus: 'STARTED',
+            ...(zoomMeetingUuid ? { zoomMeetingUuid } : {}),
+            zoomSyncError: null,
+            zoomLastSyncedAt: now,
+          },
+        });
+      } else if (
+        booking &&
+        booking.status !== 'COMPLETED' &&
+        booking.status !== 'CANCELLED' &&
+        booking.zoomMeetingStatus !== 'ENDED' &&
+        booking.zoomMeetingStatus !== 'CANCELLED'
+      ) {
+        syncedTargetId = booking.id;
+        syncedResource = 'booking';
+        await tx.booking.update({
+          where: { id: booking.id },
+          data: {
+            zoomMeetingStatus: 'STARTED',
+            ...(zoomMeetingUuid ? { zoomMeetingUuid } : {}),
+            zoomSyncError: null,
+            zoomLastSyncedAt: now,
+          },
+        });
+      } else {
+        status = 'IGNORED';
+      }
+    } else if (eventType === 'meeting.ended') {
+      if (session) {
+        syncedTargetId = session.id;
+        syncedResource = 'live_session';
+        await tx.liveSession.update({
+          where: { id: session.id },
+          data: {
+            ...(session.sessionStatus === 'SCHEDULED' || session.sessionStatus === 'LIVE'
+              ? { sessionStatus: 'COMPLETED' }
+              : {}),
+            zoomMeetingStatus: 'ENDED',
+            ...(zoomMeetingUuid ? { zoomMeetingUuid } : {}),
+            zoomSyncError: null,
+            zoomLastSyncedAt: now,
+          },
+        });
+      } else if (booking) {
+        syncedTargetId = booking.id;
+        syncedResource = 'booking';
+        await tx.booking.update({
+          where: { id: booking.id },
+          data: {
+            ...(booking.status === 'CONFIRMED' ? { status: 'COMPLETED' } : {}),
+            zoomMeetingStatus: 'ENDED',
+            ...(zoomMeetingUuid ? { zoomMeetingUuid } : {}),
+            zoomSyncError: null,
+            zoomLastSyncedAt: now,
+          },
+        });
+      } else {
+        status = 'IGNORED';
+      }
+    } else if (eventType === 'meeting.updated') {
+      const startRaw = typeof obj['start_time'] === 'string' ? new Date(obj['start_time']) : null;
+      const hasValidStart = Boolean(startRaw && !isNaN(startRaw.getTime()));
+      const rawDuration = typeof obj['duration'] === 'number' && obj['duration'] >= 5 && obj['duration'] <= 480
+        ? Math.round(obj['duration'])
+        : null;
+      const topic = typeof obj['topic'] === 'string' && obj['topic'].trim().length >= 2
+        ? obj['topic'].trim().slice(0, 200)
+        : null;
+      const timezone = typeof obj['timezone'] === 'string' && obj['timezone'].trim().length > 0
+        ? obj['timezone'].trim().slice(0, 64)
         : null;
 
-      if (eventType === 'meeting.started') {
-        if (session) {
-          syncedTargetId = session.id;
-          syncedResource = 'live_session';
-          await tx.liveSession.update({
-            where: { id: session.id },
-            data: {
-              ...(session.sessionStatus === 'SCHEDULED' ? { sessionStatus: 'LIVE' } : {}),
-              zoomMeetingStatus: 'STARTED',
-              ...(zoomMeetingUuid ? { zoomMeetingUuid } : {}),
-              zoomSyncError: null,
-              zoomLastSyncedAt: now,
-            },
-          });
-        } else if (booking) {
-          syncedTargetId = booking.id;
-          syncedResource = 'booking';
-          await tx.booking.update({
-            where: { id: booking.id },
-            data: {
-              zoomMeetingStatus: 'STARTED',
-              ...(zoomMeetingUuid ? { zoomMeetingUuid } : {}),
-              zoomSyncError: null,
-              zoomLastSyncedAt: now,
-            },
-          });
-        } else {
-          status = 'IGNORED';
-        }
-      } else if (eventType === 'meeting.ended') {
-        if (session) {
-          syncedTargetId = session.id;
-          syncedResource = 'live_session';
-          await tx.liveSession.update({
-            where: { id: session.id },
-            data: {
-              ...(session.sessionStatus === 'SCHEDULED' || session.sessionStatus === 'LIVE'
-                ? { sessionStatus: 'COMPLETED' }
-                : {}),
-              zoomMeetingStatus: 'ENDED',
-              ...(zoomMeetingUuid ? { zoomMeetingUuid } : {}),
-              zoomSyncError: null,
-              zoomLastSyncedAt: now,
-            },
-          });
-        } else if (booking) {
-          syncedTargetId = booking.id;
-          syncedResource = 'booking';
-          await tx.booking.update({
-            where: { id: booking.id },
-            data: {
-              ...(booking.status === 'CONFIRMED' ? { status: 'COMPLETED' } : {}),
-              zoomMeetingStatus: 'ENDED',
-              ...(zoomMeetingUuid ? { zoomMeetingUuid } : {}),
-              zoomSyncError: null,
-              zoomLastSyncedAt: now,
-            },
-          });
-        } else {
-          status = 'IGNORED';
-        }
-      } else if (eventType === 'meeting.updated') {
-        const startRaw = typeof obj['start_time'] === 'string' ? new Date(obj['start_time']) : null;
-        const hasValidStart = Boolean(startRaw && !isNaN(startRaw.getTime()));
-        const rawDuration = typeof obj['duration'] === 'number' && obj['duration'] >= 5 && obj['duration'] <= 480
-          ? Math.round(obj['duration'])
-          : null;
-        const topic = typeof obj['topic'] === 'string' && obj['topic'].trim().length >= 2
-          ? obj['topic'].trim().slice(0, 200)
-          : null;
-        const timezone = typeof obj['timezone'] === 'string' && obj['timezone'].trim().length > 0
-          ? obj['timezone'].trim().slice(0, 64)
-          : null;
+      if (session && session.sessionStatus !== 'CANCELLED' && session.sessionStatus !== 'COMPLETED') {
+        syncedTargetId = session.id;
+        syncedResource = 'live_session';
+        const nextStartAt = hasValidStart ? startRaw! : session.startAt;
+        const nextDuration = rawDuration ?? session.durationMinutes;
+        const nextEndAt = new Date(nextStartAt.getTime() + nextDuration * 60_000);
+        const startChanged = nextStartAt.getTime() !== session.startAt.getTime();
 
-        if (session && session.sessionStatus !== 'CANCELLED' && session.sessionStatus !== 'COMPLETED') {
-          syncedTargetId = session.id;
-          syncedResource = 'live_session';
-          const nextStartAt = hasValidStart ? startRaw! : session.startAt;
-          const nextDuration = rawDuration ?? session.durationMinutes;
-          const nextEndAt = new Date(nextStartAt.getTime() + nextDuration * 60_000);
-          const startChanged = nextStartAt.getTime() !== session.startAt.getTime();
+        await tx.liveSession.update({
+          where: { id: session.id },
+          data: {
+            ...(topic ? { title: topic } : {}),
+            ...(timezone ? { timezone } : {}),
+            startAt: nextStartAt,
+            durationMinutes: nextDuration,
+            endAt: nextEndAt,
+            zoomLastSyncedAt: now,
+            zoomSyncError: null,
+          },
+        });
 
-          await tx.liveSession.update({
-            where: { id: session.id },
-            data: {
-              ...(topic ? { title: topic } : {}),
-              ...(timezone ? { timezone } : {}),
-              startAt: nextStartAt,
-              durationMinutes: nextDuration,
-              endAt: nextEndAt,
-              zoomLastSyncedAt: now,
-              zoomSyncError: null,
-            },
-          });
-
-          if (startChanged) {
-            const reminderInstant = new Date(nextStartAt.getTime() - 60 * 60 * 1000);
-            if (reminderInstant > now) {
-              await tx.reminderPreference.updateMany({
-                where: { entityType: 'LIVE_SESSION', entityId: session.id, status: 'PENDING' },
-                data: { scheduledFor: reminderInstant },
-              });
-            }
+        if (startChanged) {
+          const reminderInstant = new Date(nextStartAt.getTime() - 60 * 60 * 1000);
+          if (reminderInstant > now) {
+            await tx.reminderPreference.updateMany({
+              where: { entityType: 'LIVE_SESSION', entityId: session.id, status: 'PENDING' },
+              data: { scheduledFor: reminderInstant },
+            });
+          }
+          if (typeof this.notifications?.prepareLiveSessionRescheduled === 'function') {
             await this.notifications.prepareLiveSessionRescheduled(
               {
                 id: session.id,
@@ -688,33 +993,35 @@ export class ZoomService {
               tx,
             );
           }
-        } else if (booking && booking.status === 'CONFIRMED') {
-          syncedTargetId = booking.id;
-          syncedResource = 'booking';
-          const nextStartAt = hasValidStart ? startRaw! : booking.startAt;
-          const durationMs = booking.endAt.getTime() - booking.startAt.getTime();
-          const nextEndAt = rawDuration
-            ? new Date(nextStartAt.getTime() + rawDuration * 60_000)
-            : new Date(nextStartAt.getTime() + durationMs);
-          const startChanged = nextStartAt.getTime() !== booking.startAt.getTime();
-          const updatedBooking = await tx.booking.update({
-            where: { id: booking.id },
-            data: {
-              startAt: nextStartAt,
-              endAt: nextEndAt,
-              zoomLastSyncedAt: now,
-              zoomSyncError: null,
-            },
-            include: { service: { select: { title: true } } },
-          });
-          if (startChanged) {
-            const reminderInstant = new Date(nextStartAt.getTime() - 60 * 60 * 1000);
-            if (reminderInstant > now) {
-              await tx.reminderPreference.updateMany({
-                where: { entityType: 'BOOKING', entityId: booking.id, status: 'PENDING' },
-                data: { scheduledFor: reminderInstant },
-              });
-            }
+        }
+      } else if (booking && booking.status === 'CONFIRMED') {
+        syncedTargetId = booking.id;
+        syncedResource = 'booking';
+        const nextStartAt = hasValidStart ? startRaw! : booking.startAt;
+        const durationMs = booking.endAt.getTime() - booking.startAt.getTime();
+        const nextEndAt = rawDuration
+          ? new Date(nextStartAt.getTime() + rawDuration * 60_000)
+          : new Date(nextStartAt.getTime() + durationMs);
+        const startChanged = nextStartAt.getTime() !== booking.startAt.getTime();
+        const updatedBooking = await tx.booking.update({
+          where: { id: booking.id },
+          data: {
+            startAt: nextStartAt,
+            endAt: nextEndAt,
+            zoomLastSyncedAt: now,
+            zoomSyncError: null,
+          },
+          include: { service: { select: { title: true } } },
+        });
+        if (startChanged) {
+          const reminderInstant = new Date(nextStartAt.getTime() - 60 * 60 * 1000);
+          if (reminderInstant > now) {
+            await tx.reminderPreference.updateMany({
+              where: { entityType: 'BOOKING', entityId: booking.id, status: 'PENDING' },
+              data: { scheduledFor: reminderInstant },
+            });
+          }
+          if (typeof this.notifications?.prepareBookingRescheduled === 'function') {
             await this.notifications.prepareBookingRescheduled(
               {
                 id: booking.id,
@@ -726,63 +1033,66 @@ export class ZoomService {
               tx,
             );
           }
-        } else {
-          status = 'IGNORED';
-        }
-      } else if (eventType === 'meeting.deleted' || eventType === 'meeting.permanently_deleted') {
-        if (session) {
-          syncedTargetId = session.id;
-          syncedResource = 'live_session';
-          await tx.liveSession.update({
-            where: { id: session.id },
-            data: {
-              ...(session.sessionStatus !== 'COMPLETED' ? { sessionStatus: 'CANCELLED' } : {}),
-              zoomMeetingStatus: 'CANCELLED',
-              cancelledAt: session.cancelledAt ?? now,
-              cancellationReason: session.cancellationReason ?? 'Cancelled via Zoom',
-              zoomLastSyncedAt: now,
-              zoomSyncError: null,
-            },
-          });
-          await tx.reminderPreference.updateMany({
-            where: { entityType: 'LIVE_SESSION', entityId: session.id, status: 'PENDING' },
-            data: { status: 'CANCELLED' },
-          });
-          await this.notifications.prepareLiveSessionCancelled(
-            { id: session.id, title: session.title, reason: 'Cancelled via Zoom' },
-            tx,
-          );
-        } else if (booking) {
-          syncedTargetId = booking.id;
-          syncedResource = 'booking';
-          await tx.booking.update({
-            where: { id: booking.id },
-            data: {
-              zoomMeetingStatus: 'CANCELLED',
-              zoomLastSyncedAt: now,
-              zoomSyncError: null,
-            },
-          });
-        } else {
-          status = 'IGNORED';
         }
       } else {
         status = 'IGNORED';
       }
+    } else if (eventType === 'meeting.deleted' || eventType === 'meeting.permanently_deleted') {
+      if (session) {
+        syncedTargetId = session.id;
+        syncedResource = 'live_session';
+        await tx.liveSession.update({
+          where: { id: session.id },
+          data: {
+            ...(session.sessionStatus !== 'COMPLETED' ? { sessionStatus: 'CANCELLED' } : {}),
+            zoomMeetingStatus: 'CANCELLED',
+            cancelledAt: session.cancelledAt ?? now,
+            cancellationReason: session.cancellationReason ?? 'Cancelled via Zoom',
+            zoomLastSyncedAt: now,
+            zoomSyncError: null,
+          },
+        });
+        await tx.reminderPreference.updateMany({
+          where: { entityType: 'LIVE_SESSION', entityId: session.id, status: 'PENDING' },
+          data: { status: 'CANCELLED' },
+        });
+        if (typeof this.notifications?.prepareLiveSessionCancelled === 'function') {
+          await this.notifications.prepareLiveSessionCancelled(
+            { id: session.id, title: session.title, reason: 'Cancelled via Zoom' },
+            tx,
+          );
+        }
+      } else if (booking) {
+        syncedTargetId = booking.id;
+        syncedResource = 'booking';
+        await tx.booking.update({
+          where: { id: booking.id },
+          data: {
+            zoomMeetingStatus: 'CANCELLED',
+            zoomLastSyncedAt: now,
+            zoomSyncError: null,
+          },
+        });
+      } else {
+        status = 'IGNORED';
+      }
+    } else {
+      status = 'IGNORED';
+    }
 
-      await tx.zoomWebhookEvent.create({
-        data: {
-          eventId,
-          eventType,
-          payloadHash,
-          zoomMeetingId,
-          eventTimestamp,
-          status,
-          errorSummary,
-          processedAt: now,
-        },
-      });
+    await tx.zoomWebhookEvent.update({
+      where: { id: row.id },
+      data: {
+        status,
+        errorSummary: null,
+        lockedAt: null,
+        lockedBy: null,
+        nextRetryAt: null,
+        processedAt: now,
+      },
+    });
 
+    if (typeof this.audit?.record === 'function') {
       await this.audit.record(
         {
           actorUserId: null,
@@ -796,12 +1106,154 @@ export class ZoomService {
             zoomMeetingId,
           },
           result: 'SUCCESS',
-          requestId,
+          requestId: row.requestId ?? 'zoom-webhook',
         },
         tx,
       );
+    }
 
-      return { received: true, duplicate: false, eventType, status };
-    });
+    return { status };
+  }
+
+  async runWebhookWorkerTick(): Promise<{ recovered: number; processed: number }> {
+    if (this.webhookTickRunning || typeof this.prisma.zoomWebhookEvent?.findMany !== 'function') {
+      return { recovered: 0, processed: 0 };
+    }
+    this.webhookTickRunning = true;
+    try {
+      const now = new Date(this.nowMs());
+      const staleCutoff = new Date(now.getTime() - WEBHOOK_STALE_LOCK_MS);
+
+      const staleRows = await this.prisma.zoomWebhookEvent.findMany({
+        where: {
+          status: 'PROCESSING',
+          lockedAt: { lt: staleCutoff },
+        },
+        select: { id: true, attemptCount: true, maxAttempts: true },
+        take: 25,
+      });
+
+      let recovered = 0;
+      for (const stale of staleRows) {
+        const nextStatus = stale.attemptCount < stale.maxAttempts ? 'RETRY_SCHEDULED' : 'FAILED';
+        const res = await this.prisma.zoomWebhookEvent.updateMany({
+          where: { id: stale.id, status: 'PROCESSING', lockedAt: { lt: staleCutoff } },
+          data: {
+            status: nextStatus,
+            lockedAt: null,
+            lockedBy: null,
+            nextRetryAt: nextStatus === 'RETRY_SCHEDULED' ? now : null,
+            errorSummary: 'Recovered from stale webhook worker lock',
+          },
+        });
+        recovered += res.count;
+      }
+
+      const due = await this.prisma.zoomWebhookEvent.findMany({
+        where: {
+          status: { in: ['PENDING', 'RETRY_SCHEDULED'] },
+          OR: [{ nextRetryAt: null }, { nextRetryAt: { lte: now } }],
+        },
+        orderBy: [{ nextRetryAt: 'asc' }, { receivedAt: 'asc' }],
+        take: 20,
+        select: { id: true },
+      });
+
+      let processed = 0;
+      for (const item of due) {
+        const res = await this.processWebhookEventById(item.id);
+        if (res && (res.status === 'PROCESSED' || res.status === 'IGNORED')) {
+          processed += 1;
+        }
+      }
+
+      return { recovered, processed };
+    } catch {
+      this.logger.warn(JSON.stringify({ event: 'zoom_webhook_worker_tick_error' }));
+      return { recovered: 0, processed: 0 };
+    } finally {
+      this.webhookTickRunning = false;
+    }
+  }
+
+  extractMeetingNumber(meetingIdOrUrl?: string | null): string | null {
+    if (!meetingIdOrUrl) return null;
+    const trimmed = meetingIdOrUrl.trim();
+    if (!trimmed) return null;
+    const urlMatch = /zoom\.us\/[jw]\/(\d+)/i.exec(trimmed);
+    const digits = (urlMatch?.[1] ?? trimmed).replace(/[^0-9]/g, '');
+    return digits.length >= 6 ? digits : null;
+  }
+
+  generateMeetingSdkJwt(meetingNumber: string, role: 0 | 1 = 0): string {
+    const cfg = readZoomConfig(this.config);
+    if (!cfg.meetingSdkKey || !cfg.meetingSdkSecret) {
+      throw new ServiceUnavailableException({
+        code: 'ZOOM_SDK_NOT_CONFIGURED',
+        message: 'In-app live classroom SDK credentials are not configured on the server yet',
+      });
+    }
+    const cleanMeetingNumber = this.extractMeetingNumber(meetingNumber);
+    if (!cleanMeetingNumber) {
+      throw new ServiceUnavailableException({
+        code: 'ZOOM_MEETING_UNAVAILABLE',
+        message: 'Live class room identifier is not ready yet',
+      });
+    }
+
+    const iat = Math.floor(this.nowMs() / 1000) - 30;
+    const exp = iat + 60 * 60;
+    const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+    const payload = Buffer.from(
+      JSON.stringify({
+        appKey: cfg.meetingSdkKey,
+        sdkKey: cfg.meetingSdkKey,
+        mn: cleanMeetingNumber,
+        role: role === 1 ? 1 : 0,
+        iat,
+        exp,
+        tokenExp: exp,
+      }),
+    ).toString('base64url');
+
+    const signature = createHmac('sha256', cfg.meetingSdkSecret)
+      .update(`${header}.${payload}`)
+      .digest('base64url');
+    return `${header}.${payload}.${signature}`;
+  }
+
+  generateMeetingSdkJoinPayload(params: {
+    meetingIdOrUrl?: string | null;
+    passcode?: string | null;
+    displayName?: string | null;
+    customMeetingTitle?: string | null;
+  }): {
+    provider: 'zoom_meeting_sdk';
+    sdkJwt: string;
+    meetingNumber: string;
+    passcode: string | null;
+    displayName: string;
+    customMeetingTitle: string;
+  } {
+    const meetingNumber = this.extractMeetingNumber(params.meetingIdOrUrl);
+    if (!meetingNumber) {
+      throw new ServiceUnavailableException({
+        code: 'ZOOM_MEETING_UNAVAILABLE',
+        message: 'Live class room is not ready for this session yet',
+      });
+    }
+    const sdkJwt = this.generateMeetingSdkJwt(meetingNumber, 0);
+    const cleanDisplayName = (params.displayName ?? '').trim().slice(0, 64) || 'Participant';
+    const customMeetingTitle = (params.customMeetingTitle ?? '').trim().slice(0, 120) || 'Live Healing Session';
+    const passcode = (params.passcode ?? '').trim() || null;
+
+    return {
+      provider: 'zoom_meeting_sdk',
+      sdkJwt,
+      meetingNumber,
+      passcode,
+      displayName: cleanDisplayName,
+      customMeetingTitle,
+    };
   }
 }

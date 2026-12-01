@@ -50,7 +50,16 @@ async function withGatewayTimeout<T>(promise: Promise<T>, timeoutMs: number): Pr
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new ServiceUnavailableException('Payment provider timed out')), timeoutMs);
+        timer = setTimeout(
+          () =>
+            reject(
+              new ServiceUnavailableException({
+                code: 'PAYMENT_GATEWAY_UNAVAILABLE',
+                message: 'Payment provider timed out. Please retry.',
+              }),
+            ),
+          timeoutMs,
+        );
       }),
     ]);
   } finally {
@@ -81,10 +90,16 @@ abstract class RazorpayGatewayProvider implements PaymentProvider {
   ) {
     const pattern = mode === 'live' ? /^rzp_live_[A-Za-z0-9]+$/ : /^rzp_test_[A-Za-z0-9]+$/;
     if (!pattern.test(id) || !secret || !webhookSecret) {
-      throw new ServiceUnavailableException();
+      throw new ServiceUnavailableException({
+        code: 'PAYMENT_GATEWAY_UNAVAILABLE',
+        message: 'Razorpay credentials are invalid or incomplete.',
+      });
     }
     if (mode === 'live' && (secret === webhookSecret || id === secret || id === webhookSecret)) {
-      throw new ServiceUnavailableException();
+      throw new ServiceUnavailableException({
+        code: 'PAYMENT_GATEWAY_UNAVAILABLE',
+        message: 'Razorpay API secrets must be distinct.',
+      });
     }
     this.keyId = id;
     this.sdk = factory
@@ -102,24 +117,36 @@ abstract class RazorpayGatewayProvider implements PaymentProvider {
         this.timeoutMs,
       );
       if (!result || typeof result.id !== 'string' || !/^order_[A-Za-z0-9]+$/.test(result.id)) {
-        throw new ServiceUnavailableException();
+        throw new ServiceUnavailableException({
+          code: 'PAYMENT_GATEWAY_UNAVAILABLE',
+          message: 'Payment provider returned an invalid order reference.',
+        });
       }
       return result.id;
     } catch (err) {
       if (err instanceof ServiceUnavailableException) throw err;
-      throw new ServiceUnavailableException('Payment provider order creation failed');
+      throw new ServiceUnavailableException({
+        code: 'PAYMENT_GATEWAY_UNAVAILABLE',
+        message: 'Payment provider order creation failed',
+      });
     }
   }
 
   verifyCheckout(order: string, payment: string, signature: string): void {
     if (!order || !payment || !signatureMatches(`${order}|${payment}`, signature, this.secret)) {
-      throw new ForbiddenException();
+      throw new ForbiddenException({
+        code: 'PAYMENT_SIGNATURE_INVALID',
+        message: 'Payment signature verification failed.',
+      });
     }
   }
 
   verifyWebhook(body: Buffer, signature: string): void {
     if (!signatureMatches(body, signature, this.webhookSecret)) {
-      throw new ForbiddenException();
+      throw new ForbiddenException({
+        code: 'PAYMENT_SIGNATURE_INVALID',
+        message: 'Webhook signature verification failed.',
+      });
     }
   }
 
@@ -179,13 +206,19 @@ export class LiveRazorpayProvider extends RazorpayGatewayProvider {
 export function configuredProvider(env: NodeJS.ProcessEnv, factory?: RazorpayClientFactory): PaymentProvider {
   const inspection = inspectRazorpayConfiguration(env);
   if (!inspection.enabled) {
-    throw new ServiceUnavailableException('Service Unavailable: payment gateway is not active');
+    throw new ServiceUnavailableException({
+      code: 'PAYMENT_GATEWAY_DISABLED',
+      message: 'Service Unavailable: payment gateway is not active',
+    });
   }
 
   const providerName = normalizePaymentProviderName(env.PAYMENT_PROVIDER ?? '');
   if (inspection.environment === 'production') {
     if (!inspection.liveExecutionAllowed || inspection.mode !== 'live' || providerName !== 'razorpay') {
-      throw new ServiceUnavailableException('Service Unavailable: payment gateway configuration is incomplete');
+      throw new ServiceUnavailableException({
+        code: 'PAYMENT_GATEWAY_UNAVAILABLE',
+        message: 'Service Unavailable: payment gateway configuration is incomplete',
+      });
     }
     return new LiveRazorpayProvider(
       (env.RAZORPAY_KEY_ID ?? '').trim(),
@@ -196,13 +229,19 @@ export function configuredProvider(env: NodeJS.ProcessEnv, factory?: RazorpayCli
   }
 
   if (inspection.keyIdPrefix === 'rzp_live_' || providerName === 'razorpay') {
-    throw new ServiceUnavailableException('Service Unavailable: live payment gateway is not allowed in this environment');
+    throw new ServiceUnavailableException({
+      code: 'PAYMENT_GATEWAY_UNAVAILABLE',
+      message: 'Service Unavailable: live payment gateway is not allowed in this environment',
+    });
   }
   if (providerName === 'mock') {
     return new MockProvider();
   }
   if (!inspection.liveExecutionAllowed || inspection.mode !== 'sandbox' || providerName !== 'razorpay-test') {
-    throw new ServiceUnavailableException('Service Unavailable: payment gateway configuration is incomplete');
+    throw new ServiceUnavailableException({
+      code: 'PAYMENT_GATEWAY_UNAVAILABLE',
+      message: 'Service Unavailable: payment gateway configuration is incomplete',
+    });
   }
   return new SandboxProvider(
     (env.RAZORPAY_KEY_ID ?? '').trim(),

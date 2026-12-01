@@ -347,6 +347,7 @@ export class AdminOperationsService {
           ...(syncedZoom
             ? {
                 zoomJoinUrl: syncedZoom.joinUrl,
+                ...(syncedZoom.password !== undefined ? { zoomPasscode: syncedZoom.password } : {}),
                 ...(syncedZoom.startUrl ? { zoomStartUrl: syncedZoom.startUrl } : {}),
                 zoomLastSyncedAt: now,
                 zoomSyncError: null,
@@ -571,12 +572,13 @@ export class AdminOperationsService {
     };
   }
 
-  private sanitizeBookingForAdmin<T extends { zoomStartUrl?: string | null }>(
+  private sanitizeBookingForAdmin<T extends { zoomStartUrl?: string | null; zoomPasscode?: string | null }>(
     booking: T,
-  ): Omit<T, 'zoomStartUrl'> {
+  ): Omit<T, 'zoomStartUrl' | 'zoomPasscode'> {
     const copy = { ...booking } as Record<string, unknown>;
     delete copy['zoomStartUrl'];
-    return copy as Omit<T, 'zoomStartUrl'>;
+    delete copy['zoomPasscode'];
+    return copy as Omit<T, 'zoomStartUrl' | 'zoomPasscode'>;
   }
 
   async listLiveSessions(query: AdminLiveSessionsQueryDto) {
@@ -624,6 +626,8 @@ export class AdminOperationsService {
           description: true,
           thumbnailReference: true,
           instructorName: true,
+          coachSubtitle: true,
+          joiningNote: true,
           startAt: true,
           endAt: true,
           timezone: true,
@@ -776,6 +780,8 @@ export class AdminOperationsService {
             description: dto.description.trim(),
             thumbnailReference: dto.thumbnailReference?.trim() || null,
             instructorName: dto.instructorName?.trim() || 'Dr. Venktesh',
+            coachSubtitle: dto.coachSubtitle?.trim() || null,
+            joiningNote: dto.joiningNote?.trim() || null,
             startAt,
             endAt,
             timezone,
@@ -953,6 +959,8 @@ export class AdminOperationsService {
             ? { thumbnailReference: dto.thumbnailReference?.trim() || null }
             : {}),
           ...(dto.instructorName !== undefined ? { instructorName: dto.instructorName.trim() } : {}),
+          ...(dto.coachSubtitle !== undefined ? { coachSubtitle: dto.coachSubtitle?.trim() || null } : {}),
+          ...(dto.joiningNote !== undefined ? { joiningNote: dto.joiningNote?.trim() || null } : {}),
           startAt,
           endAt,
           timezone,
@@ -966,6 +974,7 @@ export class AdminOperationsService {
           ...(syncedZoom
             ? {
                 zoomJoinUrl: syncedZoom.joinUrl,
+                ...(syncedZoom.password !== undefined ? { zoomPasscode: syncedZoom.password } : {}),
                 ...(syncedZoom.startUrl ? { zoomStartUrl: syncedZoom.startUrl } : {}),
                 zoomSyncError: null,
                 zoomLastSyncedAt: now,
@@ -1231,6 +1240,7 @@ export class AdminOperationsService {
       data: {
         zoomMeetingUuid: remote.uuid ?? existing.zoomMeetingUuid,
         zoomJoinUrl: remote.joinUrl,
+        ...(remote.password !== undefined ? { zoomPasscode: remote.password } : {}),
         ...(remote.startUrl ? { zoomStartUrl: remote.startUrl } : {}),
         zoomMeetingStatus: remote.status ? remote.status.toUpperCase() : existing.zoomMeetingStatus,
         sessionStatus: existing.sessionStatus === 'CANCELLED' ? 'CANCELLED' : mappedStatus,
@@ -1279,6 +1289,7 @@ export class AdminOperationsService {
       data: {
         zoomJoinUrl: remote.joinUrl,
         zoomStartUrl: startUrl,
+        ...(remote.password !== undefined ? { zoomPasscode: remote.password } : {}),
         zoomMeetingStatus: 'STARTED',
         sessionStatus: existing.sessionStatus === 'SCHEDULED' ? 'LIVE' : existing.sessionStatus,
         zoomSyncError: null,
@@ -1419,6 +1430,7 @@ export class AdminOperationsService {
         zoomMeetingUuid: meeting.uuid ?? null,
         zoomJoinUrl: meeting.joinUrl,
         zoomStartUrl: meeting.startUrl ?? null,
+        zoomPasscode: meeting.password ?? null,
         zoomMeetingStatus: 'CREATED',
         zoomSyncError: null,
         zoomLastSyncedAt: new Date(),
@@ -1459,6 +1471,7 @@ export class AdminOperationsService {
       data: {
         zoomJoinUrl: remote.joinUrl,
         zoomStartUrl: startUrl,
+        ...(remote.password !== undefined ? { zoomPasscode: remote.password } : {}),
         zoomMeetingStatus: 'STARTED',
         zoomSyncError: null,
         zoomLastSyncedAt: new Date(),

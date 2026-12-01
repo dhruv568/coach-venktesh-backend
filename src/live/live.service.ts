@@ -4,13 +4,13 @@ import {
   BadRequestException,
   ForbiddenException,
   ConflictException,
-  ServiceUnavailableException,
 } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service.js';
 import { QueryLiveSessionsDto } from './dto/query-live-sessions.dto.js';
 import { RegisterSessionDto } from './dto/register-session.dto.js';
 import { PaginatedResult } from '../bookings/bookings.service.js';
 import { NotificationHooksService } from '../notifications/notification-hooks.service.js';
+import { ZoomService } from '../zoom/zoom.service.js';
 import {
   LiveSessionAccessType,
   LiveSessionStatus,
@@ -26,6 +26,7 @@ export class LiveService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly notifications: NotificationHooksService,
+    private readonly zoom: ZoomService,
   ) {}
 
   private async evaluateEligibility(
@@ -99,6 +100,7 @@ export class LiveService {
       sessionStatus: LiveSessionStatus;
       startAt: Date;
       endAt: Date;
+      zoomMeetingId?: string | null;
       zoomJoinUrl: string | null;
       externalSessionReference: string | null;
     },
@@ -108,7 +110,7 @@ export class LiveService {
     if (!eligible) return false;
     if (session.sessionStatus === LiveSessionStatus.CANCELLED) return false;
     if (session.sessionStatus === LiveSessionStatus.COMPLETED || session.endAt <= now) return false;
-    if (!session.zoomJoinUrl && !session.externalSessionReference) return false;
+    if (!session.zoomMeetingId && !session.zoomJoinUrl && !session.externalSessionReference) return false;
     if (session.sessionStatus === LiveSessionStatus.LIVE) return true;
     return now.getTime() >= session.startAt.getTime() - JOIN_EARLY_WINDOW_MS;
   }
@@ -165,6 +167,8 @@ export class LiveService {
           description: true,
           thumbnailReference: true,
           instructorName: true,
+          coachSubtitle: true,
+          joiningNote: true,
           startAt: true,
           endAt: true,
           timezone: true,
@@ -175,6 +179,7 @@ export class LiveService {
           courseId: true,
           priceMinor: true,
           currency: true,
+          zoomMeetingId: true,
           zoomJoinUrl: true,
           externalSessionReference: true,
           cancelledAt: true,
@@ -217,6 +222,8 @@ export class LiveService {
           description: session.description,
           thumbnailReference: session.thumbnailReference,
           instructorName: session.instructorName,
+          coachSubtitle: session.coachSubtitle,
+          joiningNote: session.joiningNote,
           startAt: session.startAt,
           endAt: session.endAt,
           timezone: session.timezone,
@@ -229,7 +236,9 @@ export class LiveService {
           currency: session.currency,
           cancelledAt: session.cancelledAt,
           cancellationReason: session.cancellationReason,
-          hasMeetingLink: Boolean(session.zoomJoinUrl || session.externalSessionReference),
+          hasMeetingLink: Boolean(
+            session.zoomMeetingId || session.zoomJoinUrl || session.externalSessionReference,
+          ),
           registeredCount: session._count.registrations,
           ...(userId
             ? {
@@ -260,6 +269,8 @@ export class LiveService {
         description: true,
         thumbnailReference: true,
         instructorName: true,
+        coachSubtitle: true,
+        joiningNote: true,
         startAt: true,
         endAt: true,
         timezone: true,
@@ -270,6 +281,7 @@ export class LiveService {
         courseId: true,
         priceMinor: true,
         currency: true,
+        zoomMeetingId: true,
         zoomJoinUrl: true,
         externalSessionReference: true,
         cancelledAt: true,
@@ -311,6 +323,8 @@ export class LiveService {
       description: session.description,
       thumbnailReference: session.thumbnailReference,
       instructorName: session.instructorName,
+      coachSubtitle: session.coachSubtitle,
+      joiningNote: session.joiningNote,
       startAt: session.startAt,
       endAt: session.endAt,
       timezone: session.timezone,
@@ -323,7 +337,9 @@ export class LiveService {
       currency: session.currency,
       cancelledAt: session.cancelledAt,
       cancellationReason: session.cancellationReason,
-      hasMeetingLink: Boolean(session.zoomJoinUrl || session.externalSessionReference),
+      hasMeetingLink: Boolean(
+        session.zoomMeetingId || session.zoomJoinUrl || session.externalSessionReference,
+      ),
       registeredCount: session._count.registrations,
       isRegistered: userRegistration?.status === RegistrationStatus.REGISTERED,
       registration: userRegistration?.status === RegistrationStatus.REGISTERED ? userRegistration : null,
@@ -405,20 +421,30 @@ export class LiveService {
         );
       }
 
-      const joinUrl = session.zoomJoinUrl ?? session.externalSessionReference;
-      if (!joinUrl) {
-        throw new ServiceUnavailableException('Meeting link is not available for this session yet');
-      }
+      const profile = await tx.userProfile.findUnique({
+        where: { userId },
+        select: { name: true },
+      });
 
-      // Strictly return participant join URL only; never expose zoomStartUrl or server credentials.
+      const sdkAuth = this.zoom.generateMeetingSdkJoinPayload({
+        meetingIdOrUrl: session.zoomMeetingId ?? session.zoomJoinUrl ?? session.externalSessionReference,
+        passcode: session.zoomPasscode,
+        displayName: profile?.name,
+        customMeetingTitle: session.title,
+      });
+
+      // Strictly return embedded SDK participant credentials only;
+      // never expose joinUrl, zoomStartUrl, host URLs, or SDK secrets.
       return {
         sessionId: session.id,
         title: session.title,
+        coachSubtitle: session.coachSubtitle,
+        joiningNote: session.joiningNote,
         startAt: session.startAt,
         endAt: session.endAt,
         timezone: session.timezone,
         sessionStatus: session.sessionStatus,
-        joinUrl,
+        sdkAuth,
       };
     });
   }

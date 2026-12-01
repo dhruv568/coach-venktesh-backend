@@ -314,6 +314,8 @@ export class AdminCreateLiveSessionDto {
   @IsString() @MinLength(2) @MaxLength(10000) description!: string;
   @IsOptional() @IsString() @MaxLength(500) thumbnailReference?: string | null;
   @IsOptional() @IsString() @MinLength(2) @MaxLength(100) instructorName?: string;
+  @IsOptional() @IsString() @MaxLength(160) coachSubtitle?: string | null;
+  @IsOptional() @IsString() @MaxLength(200) joiningNote?: string | null;
   @IsString() startAt!: string;
   @IsOptional() @IsString() @MaxLength(64) timezone?: string;
   @IsInt() @Min(5) @Max(480) durationMinutes!: number;
@@ -332,6 +334,8 @@ export class AdminUpdateLiveSessionDto {
   @IsOptional() @IsString() @MinLength(2) @MaxLength(10000) description?: string;
   @IsOptional() @IsString() @MaxLength(500) thumbnailReference?: string | null;
   @IsOptional() @IsString() @MinLength(2) @MaxLength(100) instructorName?: string;
+  @IsOptional() @IsString() @MaxLength(160) coachSubtitle?: string | null;
+  @IsOptional() @IsString() @MaxLength(200) joiningNote?: string | null;
   @IsOptional() @IsString() startAt?: string;
   @IsOptional() @IsString() @MaxLength(64) timezone?: string;
   @IsOptional() @IsInt() @Min(5) @Max(480) durationMinutes?: number;

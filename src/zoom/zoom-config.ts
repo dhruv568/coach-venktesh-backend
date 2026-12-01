@@ -7,6 +7,8 @@ export interface ZoomConfigValues {
   clientSecret: string;
   hostUserId: string;
   webhookSecret: string;
+  meetingSdkKey: string;
+  meetingSdkSecret: string;
 }
 
 export interface ZoomConfigInspection {
@@ -14,9 +16,11 @@ export interface ZoomConfigInspection {
   oauthCredentialsConfigured: boolean;
   hostUserConfigured: boolean;
   webhookSecretConfigured: boolean;
+  meetingSdkConfigured: boolean;
   status: 'Healthy' | 'Degraded' | 'Not Configured';
   issues: string[];
   summary: string;
+  meetingSdkSummary: string;
 }
 
 function readKey(config: ConfigService, key: string): string {
@@ -30,7 +34,11 @@ export function readZoomConfig(config: ConfigService): ZoomConfigValues {
     clientId: readKey(config, 'ZOOM_CLIENT_ID'),
     clientSecret: readKey(config, 'ZOOM_CLIENT_SECRET'),
     hostUserId: readKey(config, 'ZOOM_HOST_USER_ID'),
-    webhookSecret: readKey(config, 'ZOOM_WEBHOOK_SECRET'),
+    webhookSecret:
+      readKey(config, 'ZOOM_WEBHOOK_SECRET') || readKey(config, 'ZOOM_WEBHOOK_SECRET_TOKEN'),
+    meetingSdkKey: readKey(config, 'ZOOM_MEETING_SDK_KEY') || readKey(config, 'ZOOM_SDK_KEY'),
+    meetingSdkSecret:
+      readKey(config, 'ZOOM_MEETING_SDK_SECRET') || readKey(config, 'ZOOM_SDK_SECRET'),
   };
 }
 
@@ -41,6 +49,10 @@ export function inspectZoomConfiguration(config: ConfigService): ZoomConfigInspe
   );
   const hostUserConfigured = Boolean(values.hostUserId);
   const webhookSecretConfigured = Boolean(values.webhookSecret);
+  const meetingSdkConfigured = Boolean(values.meetingSdkKey && values.meetingSdkSecret);
+  const meetingSdkSummary = meetingSdkConfigured
+    ? 'Zoom Meeting SDK signing credentials are configured for embedded in-app sessions.'
+    : 'In-app Meeting SDK credentials (ZOOM_MEETING_SDK_KEY / ZOOM_MEETING_SDK_SECRET) are not configured yet.';
 
   const anyPresent =
     values.enabled ||
@@ -49,7 +61,9 @@ export function inspectZoomConfiguration(config: ConfigService): ZoomConfigInspe
       values.clientId ||
       values.clientSecret ||
       values.hostUserId ||
-      values.webhookSecret,
+      values.webhookSecret ||
+      values.meetingSdkKey ||
+      values.meetingSdkSecret,
     );
 
   if (!anyPresent) {
@@ -58,9 +72,11 @@ export function inspectZoomConfiguration(config: ConfigService): ZoomConfigInspe
       oauthCredentialsConfigured: false,
       hostUserConfigured: false,
       webhookSecretConfigured: false,
+      meetingSdkConfigured: false,
       status: 'Not Configured',
       issues: ['Zoom credentials are not configured.'],
       summary: 'Zoom integration not configured yet.',
+      meetingSdkSummary,
     };
   }
 
@@ -89,10 +105,12 @@ export function inspectZoomConfiguration(config: ConfigService): ZoomConfigInspe
     oauthCredentialsConfigured,
     hostUserConfigured,
     webhookSecretConfigured,
+    meetingSdkConfigured,
     status: fullyReady ? 'Healthy' : 'Degraded',
     issues,
     summary: fullyReady
       ? 'Zoom Server-to-Server OAuth, host user, and webhook verification are configured and active.'
       : issues[0] ?? 'Zoom configuration incomplete.',
+    meetingSdkSummary,
   };
 }

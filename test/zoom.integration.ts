@@ -15,6 +15,7 @@ import { configureHttp } from '../src/common/http.js';
 import { provisionSuperAdmin } from '../src/admin/provision-super-admin.js';
 import {
   ZOOM_HTTP_TRANSPORT,
+  ZoomService,
   type ZoomHttpTransport,
 } from '../src/zoom/zoom.service.js';
 
@@ -91,6 +92,8 @@ before(async () => {
     ZOOM_CLIENT_SECRET: 'test_zoom_client_secret_value',
     ZOOM_HOST_USER_ID: 'host@coachvenktesh.test',
     ZOOM_WEBHOOK_SECRET: webhookSecret,
+    ZOOM_MEETING_SDK_KEY: 'test_zoom_sdk_key_value',
+    ZOOM_MEETING_SDK_SECRET: 'test_zoom_sdk_secret_value_32ch',
   });
 
   owner = new PrismaService(new ConfigService({ DATABASE_URL: migration['MIGRATION_DATABASE_URL'] }));
@@ -445,15 +448,19 @@ test('Student eligibility and join endpoints enforce access rules and never leak
     .send({})
     .expect(401);
 
-  // Enrolled student succeeds on /join and receives participant joinUrl only
+  // Enrolled student succeeds on /join and receives embedded SDK credentials only (no raw joinUrl/startUrl)
   const joinRes = await request(server)
     .post(`/api/v1/live-sessions/${sessionId}/join`)
     .set('Authorization', `Bearer ${enrolledToken}`)
     .send({})
     .expect(201);
-  assert.ok(String(joinRes.body.joinUrl).startsWith('https://zoom.us/j/'));
+  assert.equal(joinRes.body.joinUrl, undefined);
+  assert.equal(joinRes.body.zoomJoinUrl, undefined);
   assert.equal(joinRes.body.zoomStartUrl, undefined);
   assert.equal(joinRes.body.startUrl, undefined);
+  assert.equal(joinRes.body.sdkAuth?.provider, 'zoom_meeting_sdk');
+  assert.ok(typeof joinRes.body.sdkAuth?.sdkJwt === 'string' && joinRes.body.sdkAuth.sdkJwt.split('.').length === 3);
+  assert.doesNotMatch(JSON.stringify(joinRes.body), /test_zoom_sdk_secret_value_32ch/);
 
   // Super Admin grants outsider explicit eligibility -> outsider can now join
   await request(server)
@@ -467,7 +474,9 @@ test('Student eligibility and join endpoints enforce access rules and never leak
     .set('Authorization', `Bearer ${outsiderToken}`)
     .send({})
     .expect(201);
-  assert.ok(String(grantedJoin.body.joinUrl).startsWith('https://zoom.us/j/'));
+  assert.equal(grantedJoin.body.joinUrl, undefined);
+  assert.equal(grantedJoin.body.sdkAuth?.provider, 'zoom_meeting_sdk');
+  assert.ok(typeof grantedJoin.body.sdkAuth?.sdkJwt === 'string' && grantedJoin.body.sdkAuth.sdkJwt.split('.').length === 3);
 });
 
 test('Zoom webhook verifies signatures, handles duplicates, and syncs live session lifecycle', async () => {
@@ -492,7 +501,7 @@ test('Zoom webhook verifies signatures, handles duplicates, and syncs live sessi
   const zoomMeetingId = createRes.body.zoomMeetingId as string;
   createdSessionIds.push(sessionId);
 
-  // 1. CRC Challenge
+  // 1a. Unsigned CRC Challenge
   const crcRes = await request(server)
     .post('/api/v1/webhooks/zoom')
     .send({
@@ -506,7 +515,42 @@ test('Zoom webhook verifies signatures, handles duplicates, and syncs live sessi
     createHmac('sha256', webhookSecret).update('crc_token_xyz').digest('hex'),
   );
 
-  // 2. Invalid signature rejected
+  // 1b. Signed CRC Challenge (with x-zm-signature & x-zm-request-timestamp)
+  const signedCrcRaw = JSON.stringify({
+    event: 'endpoint.url_validation',
+    event_ts: Date.now(),
+    payload: { plainToken: 'qgg8vlvZRS6UYooatFL8Aw' },
+  });
+  const crcSig = signZoomWebhook(signedCrcRaw, webhookSecret);
+  const signedCrcRes = await request(server)
+    .post('/api/v1/webhooks/zoom')
+    .set('Content-Type', 'application/json')
+    .set('x-zm-request-timestamp', crcSig.timestamp)
+    .set('x-zm-signature', crcSig.signature)
+    .send(signedCrcRaw)
+    .expect(200);
+  assert.equal(signedCrcRes.body.plainToken, 'qgg8vlvZRS6UYooatFL8Aw');
+  assert.equal(
+    signedCrcRes.body.encryptedToken,
+    createHmac('sha256', webhookSecret).update('qgg8vlvZRS6UYooatFL8Aw').digest('hex'),
+  );
+
+  // 1c. Invalid CRC signature and empty raw body rejected
+  await request(server)
+    .post('/api/v1/webhooks/zoom')
+    .set('Content-Type', 'application/json')
+    .set('x-zm-request-timestamp', crcSig.timestamp)
+    .set('x-zm-signature', 'v0=badbadbad')
+    .send(signedCrcRaw)
+    .expect(401);
+
+  await request(server)
+    .post('/api/v1/webhooks/zoom')
+    .set('Content-Type', 'application/json')
+    .send('')
+    .expect(400);
+
+  // 2. Invalid signature, missing headers, and stale timestamp rejected
   await request(server)
     .post('/api/v1/webhooks/zoom')
     .set('x-zm-request-timestamp', String(Math.floor(Date.now() / 1000)))
@@ -514,26 +558,57 @@ test('Zoom webhook verifies signatures, handles duplicates, and syncs live sessi
     .send({ event: 'meeting.started', payload: { object: { id: zoomMeetingId } } })
     .expect(401);
 
-  // 3. meeting.started transitions SCHEDULED -> LIVE + duplicate check
-  const startedPayload = JSON.stringify({
+  await request(server)
+    .post('/api/v1/webhooks/zoom')
+    .send({ event: 'meeting.started', payload: { object: { id: zoomMeetingId } } })
+    .expect(401);
+
+  const stalePayload = JSON.stringify({
     event: 'meeting.started',
     event_ts: Date.now(),
-    payload: { object: { id: Number(zoomMeetingId), uuid: 'uuid-started' } },
+    payload: { object: { id: Number(zoomMeetingId) } },
   });
-  const sig1 = signZoomWebhook(startedPayload, webhookSecret);
-
-  const wh1 = await request(server)
+  const staleSig = signZoomWebhook(stalePayload, webhookSecret, Math.floor(Date.now() / 1000) - 600);
+  await request(server)
     .post('/api/v1/webhooks/zoom')
     .set('Content-Type', 'application/json')
-    .set('x-zm-request-timestamp', sig1.timestamp)
-    .set('x-zm-signature', sig1.signature)
-    .send(startedPayload)
-    .expect(200);
-  assert.equal(wh1.body.duplicate, false);
+    .set('x-zm-request-timestamp', staleSig.timestamp)
+    .set('x-zm-signature', staleSig.signature)
+    .send(stalePayload)
+    .expect(401);
+
+  // 3. Pretty-printed raw request body verified strictly against raw bytes + parallel duplicate protection
+  const startedPayload = `{\n  "event": "meeting.started",\n  "event_ts": ${Date.now()},\n  "payload": {\n    "object": { "id": ${Number(zoomMeetingId)}, "uuid": "uuid-started" }\n  }\n}`;
+  const sig1 = signZoomWebhook(startedPayload, webhookSecret);
+
+  const burst = await Promise.all(
+    Array.from({ length: 4 }, (_, idx) => {
+      const retrySig = signZoomWebhook(startedPayload, webhookSecret, Math.floor(Date.now() / 1000) + idx);
+      return request(server)
+        .post('/api/v1/webhooks/zoom')
+        .set('Content-Type', 'application/json')
+        .set('x-zm-request-timestamp', retrySig.timestamp)
+        .set('x-zm-signature', retrySig.signature)
+        .set('x-zm-trackingid', `trk-burst-${zoomMeetingId}-${idx}`)
+        .send(startedPayload);
+    }),
+  );
+  for (const res of burst) {
+    assert.equal(res.status, 200);
+  }
+  assert.equal(burst.filter((r) => r.body.duplicate === false).length, 1);
+  assert.equal(burst.filter((r) => r.body.duplicate === true).length, 3);
 
   const afterStart = await runtime.liveSession.findUniqueOrThrow({ where: { id: sessionId } });
   assert.equal(afterStart.sessionStatus, 'LIVE');
   assert.equal(afterStart.zoomMeetingStatus, 'STARTED');
+
+  const storedStartEvents = await runtime.zoomWebhookEvent.findMany({
+    where: { zoomMeetingId, eventType: 'meeting.started' },
+  });
+  assert.equal(storedStartEvents.length, 1);
+  assert.equal(storedStartEvents[0]!.status, 'PROCESSED');
+  assert.equal(storedStartEvents[0]!.attemptCount, 1);
 
   const whDup = await request(server)
     .post('/api/v1/webhooks/zoom')
@@ -544,7 +619,7 @@ test('Zoom webhook verifies signatures, handles duplicates, and syncs live sessi
     .expect(200);
   assert.equal(whDup.body.duplicate, true);
 
-  // 4. meeting.ended transitions LIVE -> COMPLETED
+  // 4. meeting.ended transitions LIVE -> COMPLETED, and late out-of-order meeting.started cannot downgrade it
   const endedPayload = JSON.stringify({
     event: 'meeting.ended',
     event_ts: Date.now(),
@@ -562,6 +637,70 @@ test('Zoom webhook verifies signatures, handles duplicates, and syncs live sessi
   const afterEnd = await runtime.liveSession.findUniqueOrThrow({ where: { id: sessionId } });
   assert.equal(afterEnd.sessionStatus, 'COMPLETED');
   assert.equal(afterEnd.zoomMeetingStatus, 'ENDED');
+
+  const lateStartPayload = JSON.stringify({
+    event: 'meeting.started',
+    event_ts: Date.now() + 1,
+    payload: { object: { id: Number(zoomMeetingId) } },
+  });
+  const sigLate = signZoomWebhook(lateStartPayload, webhookSecret);
+  await request(server)
+    .post('/api/v1/webhooks/zoom')
+    .set('Content-Type', 'application/json')
+    .set('x-zm-request-timestamp', sigLate.timestamp)
+    .set('x-zm-signature', sigLate.signature)
+    .send(lateStartPayload)
+    .expect(200);
+
+  const afterLate = await runtime.liveSession.findUniqueOrThrow({ where: { id: sessionId } });
+  assert.equal(afterLate.sessionStatus, 'COMPLETED');
+  assert.equal(afterLate.zoomMeetingStatus, 'ENDED');
+
+  // 5. Durable worker recovers stale PROCESSING lock and retries RETRY_SCHEDULED webhook events
+  const retryTargetRes = await request(server)
+    .post('/api/v1/admin/live-sessions')
+    .set('Authorization', `Bearer ${superAdminToken}`)
+    .send({
+      title: `${tag} Worker Recovery Session`,
+      description: 'Durable retry & stale lock test',
+      startAt: new Date(Date.now() + 3 * 60 * 60_000).toISOString(),
+      durationMinutes: 45,
+      capacity: 25,
+      accessType: 'FREE',
+      publicationStatus: 'PUBLISHED',
+      mediaProvider: 'zoom',
+      createZoomMeeting: true,
+    })
+    .expect(201);
+  const recoverySessionId = retryTargetRes.body.id as string;
+  const recoveryMeetingId = retryTargetRes.body.zoomMeetingId as string;
+  createdSessionIds.push(recoverySessionId);
+
+  const staleEvent = await owner.zoomWebhookEvent.create({
+    data: {
+      eventId: `stale-${randomUUID()}`,
+      eventType: 'meeting.started',
+      payloadHash: randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, ''),
+      zoomMeetingId: recoveryMeetingId,
+      eventTimestamp: new Date(),
+      payload: { event: 'meeting.started', event_ts: Date.now(), payload: { object: { id: Number(recoveryMeetingId) } } },
+      status: 'PROCESSING',
+      attemptCount: 1,
+      maxAttempts: 5,
+      lockedAt: new Date(Date.now() - 5 * 60_000),
+      lockedBy: 'crashed-worker',
+    },
+  });
+
+  const zoomSvc = app.get(ZoomService);
+  const workerRes = await zoomSvc.runWebhookWorkerTick();
+  assert.ok(workerRes.recovered >= 1);
+  assert.ok(workerRes.processed >= 1);
+
+  const recoveredSession = await runtime.liveSession.findUniqueOrThrow({ where: { id: recoverySessionId } });
+  assert.equal(recoveredSession.sessionStatus, 'LIVE');
+  const recoveredEvent = await runtime.zoomWebhookEvent.findUniqueOrThrow({ where: { id: staleEvent.id } });
+  assert.equal(recoveredEvent.status, 'PROCESSED');
 });
 
 test('Reschedule, cancel, booking Zoom sync, and safe diagnostics work end-to-end', async () => {
@@ -628,14 +767,21 @@ test('Reschedule, cancel, booking Zoom sync, and safe diagnostics work end-to-en
     (b) => b['id'] === bookingId,
   );
   assert.ok(myBk);
+  assert.equal(myBk['hasZoomMeeting'], true);
   assert.equal(myBk['zoomStartUrl'], undefined);
+  assert.equal(myBk['zoomMeetingId'], undefined);
+  assert.equal(myBk['zoomMeetingUuid'], undefined);
+  assert.equal(myBk['zoomJoinUrl'], undefined);
+  assert.equal(myBk['zoomPasscode'], undefined);
 
   const bkJoin = await request(server)
     .post(`/api/v1/bookings/${bookingId}/join`)
     .set('Authorization', `Bearer ${enrolledToken}`)
     .send({})
     .expect(201);
-  assert.ok(String(bkJoin.body.joinUrl).startsWith('https://zoom.us/j/'));
+  assert.equal(bkJoin.body.joinUrl, undefined);
+  assert.equal(bkJoin.body.sdkAuth?.provider, 'zoom_meeting_sdk');
+  assert.ok(typeof bkJoin.body.sdkAuth?.sdkJwt === 'string' && bkJoin.body.sdkAuth.sdkJwt.split('.').length === 3);
 
   const bkStart = await request(server)
     .post(`/api/v1/admin/bookings/${bookingId}/start`)
@@ -650,5 +796,13 @@ test('Reschedule, cancel, booking Zoom sync, and safe diagnostics work end-to-en
     .set('Authorization', `Bearer ${superAdminToken}`)
     .expect(200);
   assert.equal(diag.body.configuration.status, 'Healthy');
-  assert.doesNotMatch(JSON.stringify(diag.body), /test_zoom_client_secret_value/);
+  assert.equal(diag.body.configuration.meetingSdkConfigured, true);
+  assert.equal(diag.body.webhooks.configured, true);
+  assert.ok(diag.body.webhooks.processedCount >= 3);
+  assert.equal(diag.body.webhooks.pendingCount, 0);
+  assert.equal(diag.body.webhooks.failedCount, 0);
+  assert.doesNotMatch(
+    JSON.stringify(diag.body),
+    new RegExp(`test_zoom_client_secret_value|test_zoom_sdk_secret_value_32ch|${webhookSecret}`),
+  );
 });

@@ -13,7 +13,7 @@ export class ZoomWebhookController {
     @Req() req: RawBodyRequest<Request>,
     @Headers() headers: Record<string, string | string[] | undefined>,
   ) {
-    if (!req.rawBody) {
+    if (!req.rawBody || req.rawBody.length === 0) {
       throw new BadRequestException('Raw request body is required for Zoom webhook verification');
     }
     const requestId = (req.res?.locals['requestId'] as string | undefined) ?? 'zoom-webhook';

@@ -743,7 +743,7 @@ export class TroubleshootingService {
         },
       }),
       this.prisma.zoomWebhookEvent.findMany({
-        orderBy: { processedAt: 'desc' },
+        orderBy: [{ receivedAt: 'desc' }, { processedAt: 'desc' }],
         take: 20,
         select: {
           id: true,
@@ -751,7 +751,9 @@ export class TroubleshootingService {
           eventType: true,
           zoomMeetingId: true,
           status: true,
+          attemptCount: true,
           errorSummary: true,
+          receivedAt: true,
           processedAt: true,
         },
       }),
@@ -780,6 +782,10 @@ export class TroubleshootingService {
         configured: configuration.webhookSecretConfigured,
         processedCount: webhookCounts['PROCESSED'] ?? 0,
         ignoredCount: webhookCounts['IGNORED'] ?? 0,
+        pendingCount:
+          (webhookCounts['PENDING'] ?? 0) +
+          (webhookCounts['PROCESSING'] ?? 0) +
+          (webhookCounts['RETRY_SCHEDULED'] ?? 0),
         failedCount: webhookCounts['FAILED'] ?? 0,
         recentEvents: recentWebhooks,
       },

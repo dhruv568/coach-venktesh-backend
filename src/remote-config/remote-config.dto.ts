@@ -149,7 +149,7 @@ export const DEFAULT_HOME_CATEGORIES: HomeCategory[] = [
   {
     id: 'live_sessions',
     title: 'Live Sessions',
-    subtitle: 'Join guided Zoom healing',
+    subtitle: 'Join guided live healing',
     route: '/live',
     iconKey: 'live',
     order: 1,

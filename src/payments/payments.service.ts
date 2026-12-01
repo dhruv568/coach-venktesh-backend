@@ -98,8 +98,36 @@ export class PaymentsService {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${userId},0))`;
       const existing = await tx.paymentOrder.findUnique({ where: { userId_idempotencyKey: { userId, idempotencyKey: key } } });
       if (existing) {
-        if (existing.bookingId !== bookingId || existing.provider !== provider.name || !existing.providerOrderId) {
-          throw new ConflictException();
+        if (existing.bookingId !== bookingId || existing.provider !== provider.name) {
+          throw new ConflictException({
+            code: 'PAYMENT_ORDER_CONFLICT',
+            message: 'Payment idempotency key does not match this booking',
+          });
+        }
+        if (existing.status === 'FAILED') {
+          throw new ConflictException({
+            code: 'PAYMENT_ORDER_CONFLICT',
+            message: 'Previous payment attempt failed. Please start a new payment attempt.',
+          });
+        }
+        if (!existing.providerOrderId) {
+          const booking = await tx.booking.findFirst({ where: { id: bookingId, userId } });
+          if (
+            !booking ||
+            booking.status !== 'PENDING_PAYMENT' ||
+            booking.paymentStatus !== 'PENDING' ||
+            !booking.expiresAt ||
+            booking.expiresAt <= new Date() ||
+            booking.priceMinorSnapshot <= 0 ||
+            booking.currency !== 'INR'
+          ) {
+            await tx.paymentOrder.update({ where: { id: existing.id }, data: { status: 'FAILED' } });
+            throw new BadRequestException({
+              code: 'PAYMENT_BOOKING_EXPIRED',
+              message: 'This consultation reservation has expired or is no longer payable.',
+            });
+          }
+          return { order: existing, fresh: true };
         }
         return { order: existing, fresh: false };
       }
@@ -107,18 +135,41 @@ export class PaymentsService {
       if (recent >= 10) throw new HttpException('Too many order requests', 429);
       const booking = await tx.booking.findFirst({ where: { id: bookingId, userId } });
       if (!booking) throw new NotFoundException();
-      if (
-        booking.status !== 'PENDING_PAYMENT' ||
-        booking.paymentStatus !== 'PENDING' ||
-        !booking.expiresAt ||
-        booking.expiresAt <= new Date() ||
-        booking.priceMinorSnapshot <= 0 ||
-        booking.currency !== 'INR'
-      ) {
-        throw new BadRequestException();
+      if (booking.status !== 'PENDING_PAYMENT' || booking.paymentStatus !== 'PENDING') {
+        throw new BadRequestException({
+          code: 'PAYMENT_BOOKING_NOT_ELIGIBLE',
+          message: 'Consultation booking is not awaiting payment.',
+        });
       }
-      if (await tx.paymentOrder.count({ where: { bookingId, status: { not: 'FAILED' } } })) {
-        throw new ConflictException();
+      if (!booking.expiresAt || booking.expiresAt <= new Date()) {
+        throw new BadRequestException({
+          code: 'PAYMENT_BOOKING_EXPIRED',
+          message: 'Consultation reservation window expired. Please select a new slot.',
+        });
+      }
+      if (booking.priceMinorSnapshot <= 0 || booking.currency !== 'INR') {
+        throw new BadRequestException({
+          code: 'PAYMENT_BOOKING_NOT_ELIGIBLE',
+          message: 'Consultation amount or currency is invalid for online checkout.',
+        });
+      }
+      const activeOrder = await tx.paymentOrder.findFirst({
+        where: { bookingId, status: { not: 'FAILED' } },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (activeOrder) {
+        if (
+          activeOrder.status === 'PENDING' &&
+          !activeOrder.providerOrderId &&
+          activeOrder.userId === userId &&
+          activeOrder.provider === provider.name
+        ) {
+          return { order: activeOrder, fresh: true };
+        }
+        throw new ConflictException({
+          code: 'PAYMENT_ORDER_CONFLICT',
+          message: 'A pending payment order already exists for this consultation. Reloading order details.',
+        });
       }
       const order = await tx.paymentOrder.create({
         data: {
@@ -135,16 +186,35 @@ export class PaymentsService {
       return { order, fresh: true };
     });
     if (!result.fresh) return result.order;
-    // Keep the durable receipt on ambiguous network failure; never blindly recreate a gateway order.
+    // Retry unprovisioned attempts on the same durable receipt; mark explicit gateway rejections as FAILED so users can retry.
     const order = result.order;
     try {
       const providerOrderId = await provider.order(order.id, order.amountMinor, order.currency);
       if (!providerOrderId || typeof providerOrderId !== 'string') {
-        throw new ServiceUnavailableException();
+        throw new ServiceUnavailableException({
+          code: 'PAYMENT_GATEWAY_UNAVAILABLE',
+          message: 'Payment gateway returned an empty order reference.',
+        });
       }
       return await this.db.paymentOrder.update({ where: { id: order.id }, data: { providerOrderId } });
-    } catch {
-      throw new ServiceUnavailableException();
+    } catch (err) {
+      const isTimeout = err instanceof HttpException && err.message.includes('timed out');
+      if (!isTimeout) {
+        await this.db.paymentOrder
+          .updateMany({
+            where: { id: order.id, providerOrderId: null, status: 'PENDING' },
+            data: { status: 'FAILED' },
+          })
+          .catch(() => {});
+      }
+      if (err instanceof ServiceUnavailableException) {
+        const resp = err.getResponse();
+        if (typeof resp === 'object' && resp !== null && 'code' in resp) throw err;
+      }
+      throw new ServiceUnavailableException({
+        code: 'PAYMENT_GATEWAY_UNAVAILABLE',
+        message: 'Unable to initiate Razorpay checkout order. Please retry.',
+      });
     }
   }
 
@@ -152,7 +222,10 @@ export class PaymentsService {
     const p = this.provider();
     const order = await this.get(userId, id);
     if (order.purpose !== 'BOOKING' || !order.bookingId || !order.providerOrderId || order.provider !== p.name) {
-      throw new BadRequestException();
+      throw new BadRequestException({
+        code: 'PAYMENT_BOOKING_NOT_ELIGIBLE',
+        message: 'Payment order cannot be verified for this booking.',
+      });
     }
     p.verifyCheckout(order.providerOrderId, payment, signature);
     return this.settle(p, id, payment);
@@ -217,10 +290,16 @@ export class PaymentsService {
         o.currency !== 'INR' ||
         p.name !== o.provider
       ) {
-        throw new ForbiddenException();
+        throw new ForbiddenException({
+          code: 'PAYMENT_AMOUNT_MISMATCH',
+          message: 'Payment details do not match order amount or currency.',
+        });
       }
       if (!['captured', 'failed'].includes(remote.status)) {
-        throw new ConflictException();
+        throw new ConflictException({
+          code: 'PAYMENT_NOT_CAPTURED',
+          message: 'Payment is authorized or pending and has not been captured yet.',
+        });
       }
       if (event) {
         const entry = await tx.paymentWebhookEvent.createMany({
