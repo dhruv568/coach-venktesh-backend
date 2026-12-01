@@ -1781,7 +1781,7 @@ export class AdminOperationsService {
         entityId: h.entityId,
         targetAudience: h.targetAudience,
         title: h.title,
-        payload: h.payload,
+        payload: h.payload ?? {},
         scheduledFor: h.scheduledFor,
         status: h.status,
         campaignId: h.campaignId,
@@ -1797,9 +1797,9 @@ export class AdminOperationsService {
         scheduledFor: r.scheduledFor,
         status: r.status,
         recipient: {
-          id: r.user.id,
-          name: r.user.profile?.name ?? 'Guest',
-          phoneMasked: maskPhone(r.user.phone),
+          id: r.user?.id ?? '',
+          name: r.user?.profile?.name ?? 'Guest',
+          phoneMasked: r.user?.phone ? maskPhone(r.user.phone) : '••••',
         },
       })),
     };

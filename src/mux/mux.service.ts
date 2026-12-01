@@ -111,26 +111,26 @@ export class MuxService {
   } {
     const cfg = readMuxConfig(this.config);
     if (options.requireEnabled !== false && !cfg.enabled) {
-      throw new ServiceUnavailableException('Mux video delivery is disabled (MUX_ENABLED=false)');
+      throw new ServiceUnavailableException('Video streaming service is currently disabled.');
     }
     if (!cfg.tokenId || !cfg.tokenSecret) {
-      throw new ServiceUnavailableException('Mux API credentials are not configured');
+      throw new ServiceUnavailableException('Video service is currently unavailable.');
     }
 
     let normalizedKey: string | undefined;
     if (options.requireSigning) {
       if (!cfg.signingKeyId || !cfg.signingPrivateKeyRaw) {
-        throw new ServiceUnavailableException('Mux signing key is not configured');
+        throw new ServiceUnavailableException('Video playback protection is not configured.');
       }
       try {
         normalizedKey = normalizeMuxPrivateKey(cfg.signingPrivateKeyRaw);
       } catch {
-        throw new ServiceUnavailableException('Mux signing private key configuration is invalid');
+        throw new ServiceUnavailableException('Video playback protection configuration is invalid.');
       }
     }
 
     if (options.requireWebhook && !cfg.webhookSecret) {
-      throw new ServiceUnavailableException('Mux webhook secret is not configured');
+      throw new ServiceUnavailableException('Video status updates configuration is incomplete.');
     }
 
     const client = this.factory({
@@ -237,11 +237,11 @@ export class MuxService {
         },
       });
     } catch {
-      throw new ServiceUnavailableException('Unable to initialize direct upload with Mux');
+      throw new ServiceUnavailableException('Unable to prepare video upload. Please try again.');
     }
 
     if (!upload.id || !upload.url) {
-      throw new ServiceUnavailableException('Mux did not return a valid direct upload URL');
+      throw new ServiceUnavailableException('Unable to prepare video upload URL. Please try again.');
     }
 
     const now = new Date();
@@ -338,7 +338,7 @@ export class MuxService {
     try {
       await client.video.uploads.cancel(lesson.muxUploadId);
     } catch {
-      throw new ServiceUnavailableException('Could not cancel upload on Mux; upload may have already completed');
+      throw new ServiceUnavailableException('Could not cancel upload; upload may have already completed');
     }
 
     const updated = await this.prisma.$transaction(async (tx) => {
@@ -382,7 +382,7 @@ export class MuxService {
     const lesson = await this.prisma.lesson.findFirst({ where: { id: lessonId, courseId } });
     if (!lesson) throw new NotFoundException('Lesson not found');
     if (!lesson.muxUploadId && !lesson.muxAssetId) {
-      throw new BadRequestException('Lesson has no Mux upload or asset reference to refresh');
+      throw new BadRequestException('Lesson has no uploaded video to refresh');
     }
 
     const { client } = this.getClient({ requireEnabled: true });
@@ -417,14 +417,14 @@ export class MuxService {
           readyAt = lesson.videoReadyAt ?? new Date();
         } else {
           status = 'FAILED';
-          errorSummary = 'Mux asset is ready but missing a signed playback ID';
+          errorSummary = 'Video is ready but missing a signed playback identifier';
         }
         if (typeof asset.duration === 'number' && asset.duration > 0) {
           durationSeconds = Math.round(asset.duration);
         }
       } else if (asset.status === 'errored') {
         status = 'FAILED';
-        errorSummary = asset.errors?.messages?.[0]?.slice(0, 300) ?? 'Mux asset processing failed';
+        errorSummary = asset.errors?.messages?.[0]?.slice(0, 300) ?? 'Video processing failed';
       } else {
         status = 'PROCESSING';
       }
@@ -481,7 +481,7 @@ export class MuxService {
       try {
         await client.video.assets.delete(lesson.muxAssetId);
       } catch {
-        throw new ServiceUnavailableException('Failed to delete remote Mux asset');
+        throw new ServiceUnavailableException('Failed to delete remote video file');
       }
     }
 
@@ -563,14 +563,14 @@ export class MuxService {
   async checkApiConnectivity(): Promise<{ reachable: boolean; detail: string }> {
     const inspection = this.getConfigInspection();
     if (!inspection.credentialsConfigured) {
-      return { reachable: false, detail: 'Mux credentials not configured.' };
+      return { reachable: false, detail: 'Video streaming service is not configured.' };
     }
     try {
       const { client } = this.getClient({ requireEnabled: false });
       await client.video.assets.list({ limit: 1 });
-      return { reachable: true, detail: 'Mux API responded cleanly.' };
+      return { reachable: true, detail: 'Video streaming service responded cleanly.' };
     } catch {
-      return { reachable: false, detail: 'Mux API connectivity check failed.' };
+      return { reachable: false, detail: 'Video streaming service connectivity check failed.' };
     }
   }
 
@@ -592,7 +592,7 @@ export class MuxService {
     try {
       event = await client.webhooks.unwrap(rawBody, headers, webhookSecret);
     } catch {
-      throw new UnauthorizedException('Invalid Mux webhook signature');
+      throw new UnauthorizedException('Invalid video webhook signature');
     }
 
     const payloadHash = createHash('sha256').update(rawBody).digest('hex');
@@ -649,7 +649,7 @@ export class MuxService {
           status = 'IGNORED';
         } else if (lesson.videoProcessingStatus !== 'READY') {
           const errObj = data['error'] as { message?: string } | undefined;
-          const msg = errObj?.message?.slice(0, 300) ?? 'Mux direct upload failed';
+          const msg = errObj?.message?.slice(0, 300) ?? 'Video upload failed';
           errorSummary = msg;
           await tx.lesson.update({
             where: { id: lesson.id },
@@ -664,7 +664,7 @@ export class MuxService {
               category: 'INTEGRATION',
               operationName: 'MUX_UPLOAD_ERRORED',
               status: 'FAILED',
-              sanitizedMessage: `Mux upload failed for lesson ${lesson.id}`,
+              sanitizedMessage: `Video upload failed for lesson ${lesson.id}`,
             },
           });
         } else {
@@ -737,7 +737,7 @@ export class MuxService {
           status = 'IGNORED';
         } else {
           const errors = data['errors'] as { messages?: string[] } | undefined;
-          const msg = errors?.messages?.[0]?.slice(0, 300) ?? 'Mux asset processing errored';
+          const msg = errors?.messages?.[0]?.slice(0, 300) ?? 'Video processing error';
           errorSummary = msg;
           await tx.lesson.update({
             where: { id: lesson.id },
@@ -752,7 +752,7 @@ export class MuxService {
               category: 'INTEGRATION',
               operationName: 'MUX_ASSET_ERRORED',
               status: 'FAILED',
-              sanitizedMessage: `Mux asset processing failed for lesson ${lesson.id}`,
+              sanitizedMessage: `Video processing failed for lesson ${lesson.id}`,
             },
           });
         }

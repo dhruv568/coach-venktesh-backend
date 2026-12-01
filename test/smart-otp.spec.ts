@@ -33,3 +33,22 @@ test('malformed, rejected and inconsistent provider responses fail closed', asyn
     await assert.rejects(provider.verify('+919000000000', '012345'));
   }
 });
+
+test('wrong/expired OTP responses map to UnauthorizedException (401) while gateway 401/403 map to 503', async () => {
+  for (const res of [
+    Response.json({ return: false, status_code: 200, message: 'Invalid OTP' }),
+    Response.json({ return: false, status_code: 200, message: 'OTP expired' }),
+    Response.json({ return: false, message: 'OTP mismatch' }, { status: 400 }),
+  ]) {
+    const provider = new SmartOtpProvider(config, async () => res);
+    await assert.rejects(provider.verify('+919000000000', '012345'), (err: { getStatus?: () => number }) => err.getStatus?.() === 401);
+  }
+  for (const gatewayErr of [
+    Response.json({ message: 'Unauthorized' }, { status: 401 }),
+    Response.json({ message: 'Forbidden' }, { status: 403 }),
+    Response.json({ return: false, status_code: 200, message: 'Invalid API key' }),
+  ]) {
+    const provider = new SmartOtpProvider(config, async () => gatewayErr);
+    await assert.rejects(provider.verify('+919000000000', '012345'), (err: { getStatus?: () => number }) => err.getStatus?.() === 503);
+  }
+});

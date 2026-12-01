@@ -84,10 +84,10 @@ export class PaymentsWebhookController {
   @HttpCode(200)
   handle(
     @Req() req: RawBodyRequest<Request>,
-    @Headers('x-razorpay-signature') sig: string,
-    @Headers('x-razorpay-event-id') id: string,
+    @Headers('x-razorpay-signature') sig?: string,
+    @Headers('x-razorpay-event-id') id?: string,
   ) {
     if (!req.rawBody || req.rawBody.length === 0) throw new BadRequestException();
-    return this.payments.webhook(req.rawBody, sig, id);
+    return this.payments.webhook(req.rawBody, sig ?? '', id);
   }
 }

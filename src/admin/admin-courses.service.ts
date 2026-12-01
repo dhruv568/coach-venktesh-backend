@@ -654,7 +654,7 @@ export class AdminCoursesService {
         dto.publicationStatus === 'PUBLISHED' &&
         (existing.videoProcessingStatus !== 'READY' || !existing.muxPlaybackId)
       ) {
-        throw new BadRequestException('Lesson can only be published after its Mux video is READY');
+        throw new BadRequestException('Lesson can only be published after its video is ready');
       }
 
       const updated = await tx.lesson.update({

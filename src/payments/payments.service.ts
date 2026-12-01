@@ -158,7 +158,7 @@ export class PaymentsService {
     return this.settle(p, id, payment);
   }
 
-  async webhook(body: Buffer, signature: string, eventId: string) {
+  async webhook(body: Buffer, signature: string, eventId?: string) {
     const p = this.provider();
     p.verifyWebhook(body, signature);
     const hash = createHash('sha256').update(body).digest('hex');
@@ -172,15 +172,14 @@ export class PaymentsService {
       return { ignored: true };
     }
     const entity = payload?.payload?.payment?.entity;
+    const normalizedEventId = typeof eventId === 'string' && eventId.trim() ? eventId.trim() : hash;
     if (
       !entity ||
       typeof entity.order_id !== 'string' ||
       !entity.order_id ||
       typeof entity.id !== 'string' ||
       !/^pay_[a-zA-Z0-9]+$/.test(entity.id) ||
-      typeof eventId !== 'string' ||
-      !eventId.trim() ||
-      eventId.length > 150
+      normalizedEventId.length > 150
     ) {
       throw new BadRequestException();
     }
@@ -188,7 +187,7 @@ export class PaymentsService {
       where: { provider_providerOrderId: { provider: p.name, providerOrderId: entity.order_id } },
     });
     if (!order) throw new NotFoundException();
-    return this.settle(p, order.id, entity.id, { eventId, hash, type: payload.event });
+    return this.settle(p, order.id, entity.id, { eventId: normalizedEventId, hash, type: payload.event });
   }
 
   private async settle(

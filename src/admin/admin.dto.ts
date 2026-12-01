@@ -402,6 +402,24 @@ export class ExecuteRepairActionDto {
   targetId?: string;
 
   @IsOptional()
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(100)
+  @IsUUID('4', { each: true })
+  incidentIds?: string[];
+
+  @IsOptional()
+  @IsString()
+  @Transform(({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value))
+  @MinLength(5)
+  @MaxLength(500)
+  reason?: string;
+
+  @IsOptional()
+  @IsIn(['MANUAL_ACKNOWLEDGMENT', 'VERIFIED_TECHNICAL_RECOVERY'])
+  resolutionType?: 'MANUAL_ACKNOWLEDGMENT' | 'VERIFIED_TECHNICAL_RECOVERY';
+
+  @IsOptional()
   @IsString()
   @Matches(/^[a-zA-Z0-9_-]{8,128}$/)
   idempotencyKey?: string;
@@ -412,6 +430,13 @@ export class PreviewRepairActionDto {
   @IsString()
   @MaxLength(128)
   targetId?: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(100)
+  @IsUUID('4', { each: true })
+  incidentIds?: string[];
 }
 
 export class AdminAuditLogsQueryDto extends AdminPageQueryDto {

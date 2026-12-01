@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -15,13 +16,14 @@ import { MuxService } from '../mux/mux.service.js';
 import { ZoomService } from '../zoom/zoom.service.js';
 import { FirebaseAdminService } from '../notifications/firebase-admin.service.js';
 import { inspectRazorpayConfiguration } from '../payments/razorpay-config.js';
-import type { ExecuteRepairActionDto } from './admin.dto.js';
+import type { ExecuteRepairActionDto, PreviewRepairActionDto } from './admin.dto.js';
 
 export interface RepairActionDefinition {
   key: string;
   title: string;
   explanation: string;
   requiresTargetId: boolean;
+  requiresIncidentSelection?: boolean;
   targetLabel?: string;
   requiresConfirmation: boolean;
   rollbackSupported: boolean;
@@ -96,8 +98,8 @@ export const REPAIR_ACTION_CATALOG: RepairActionDefinition[] = [
   },
   {
     key: 'refresh_mux_video_status',
-    title: 'Refresh Mux Video Processing Status',
-    explanation: 'Queries Mux API for the latest upload or asset processing status of a lesson and synchronizes database state.',
+    title: 'Refresh Video Processing Status',
+    explanation: 'Queries the video streaming service for the latest upload or processing status of a lesson and synchronizes database state.',
     requiresTargetId: true,
     targetLabel: 'Target Lesson UUID',
     requiresConfirmation: false,
@@ -105,8 +107,8 @@ export const REPAIR_ACTION_CATALOG: RepairActionDefinition[] = [
   },
   {
     key: 'reconcile_mux_asset_metadata',
-    title: 'Reconcile Mux Asset Metadata',
-    explanation: 'Synchronizes duration, signed playback ID, and policy metadata from Mux for a lesson asset.',
+    title: 'Reconcile Video Asset Metadata',
+    explanation: 'Synchronizes duration, signed playback ID, and protection policy metadata for a lesson video.',
     requiresTargetId: true,
     targetLabel: 'Target Lesson UUID',
     requiresConfirmation: false,
@@ -114,8 +116,8 @@ export const REPAIR_ACTION_CATALOG: RepairActionDefinition[] = [
   },
   {
     key: 'recheck_mux_playback_availability',
-    title: 'Recheck Mux Signed Playback Availability',
-    explanation: 'Verifies whether a lesson has a ready Mux asset with a valid signed playback policy and mintable RS256 token.',
+    title: 'Recheck Video Playback Availability',
+    explanation: 'Verifies whether a lesson has a ready video with a valid protected playback policy and active access token.',
     requiresTargetId: true,
     targetLabel: 'Target Lesson UUID',
     requiresConfirmation: false,
@@ -123,9 +125,18 @@ export const REPAIR_ACTION_CATALOG: RepairActionDefinition[] = [
   },
   {
     key: 'retry_failed_mux_sync',
-    title: 'Retry Pending or Failed Mux Status Sync',
-    explanation: 'Re-polls Mux for up to 20 lessons stuck in UPLOADING, PROCESSING, or FAILED states.',
+    title: 'Retry Pending or Failed Video Sync',
+    explanation: 'Re-polls the video streaming service for up to 20 lessons stuck in UPLOADING, PROCESSING, or FAILED states.',
     requiresTargetId: false,
+    requiresConfirmation: true,
+    rollbackSupported: false,
+  },
+  {
+    key: 'resolve_acknowledged_incidents',
+    title: 'Resolve Selected Error Incidents',
+    explanation: 'Requires explicitly selected incident IDs and an audit reason to record manual acknowledgment or verified technical recovery while preserving all historical and unselected open failures.',
+    requiresTargetId: false,
+    requiresIncidentSelection: true,
     requiresConfirmation: true,
     rollbackSupported: false,
   },
@@ -151,17 +162,86 @@ export class TroubleshootingService {
     const dbStart = performance.now();
     const dbUp = await this.prisma.isAvailable();
     const dbLatencyMs = Math.round(performance.now() - dbStart);
+    const nowMs = Date.now();
+    const activeWindowMs = 24 * 60 * 60 * 1000;
+    const activeCutoff = new Date(nowMs - activeWindowMs);
+    const openCategories = ['API_ERROR', 'BACKGROUND_JOB', 'INTEGRATION'] as const;
 
-    const [recentErrors, failedBackgroundJobs, recentOperations] = await Promise.all([
+    const [
+      recentErrors,
+      openApiIncidents,
+      failedBackgroundJobs,
+      recentErrorsCount,
+      activeRecentCount,
+      unresolvedHistoricalCount,
+      totalOpenIncidents,
+      resolvedHistoricalCount,
+      manualAcknowledgmentCount,
+      verifiedRecoveryCount,
+      failedBackgroundCount,
+      recentOperations,
+    ] = await Promise.all([
       this.prisma.systemOperationEvent.findMany({
         where: { category: 'API_ERROR' },
         orderBy: { createdAt: 'desc' },
-        take: 20,
+        take: 40,
+      }),
+      this.prisma.systemOperationEvent.findMany({
+        where: {
+          category: { in: [...openCategories] },
+          status: { in: ['FAILED', 'RETRYING'] },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 40,
       }),
       this.prisma.systemOperationEvent.findMany({
         where: { category: 'BACKGROUND_JOB', status: { in: ['FAILED', 'RETRYING'] } },
         orderBy: { createdAt: 'desc' },
         take: 20,
+      }),
+      this.prisma.systemOperationEvent.count({
+        where: {
+          category: { in: [...openCategories] },
+          createdAt: { gte: activeCutoff },
+        },
+      }),
+      this.prisma.systemOperationEvent.count({
+        where: {
+          category: { in: [...openCategories] },
+          status: { in: ['FAILED', 'RETRYING'] },
+          createdAt: { gte: activeCutoff },
+        },
+      }),
+      this.prisma.systemOperationEvent.count({
+        where: {
+          category: { in: [...openCategories] },
+          status: { in: ['FAILED', 'RETRYING'] },
+          createdAt: { lt: activeCutoff },
+        },
+      }),
+      this.prisma.systemOperationEvent.count({
+        where: {
+          category: { in: [...openCategories] },
+          status: { in: ['FAILED', 'RETRYING'] },
+        },
+      }),
+      this.prisma.systemOperationEvent.count({
+        where: { status: 'RESOLVED' },
+      }),
+      this.prisma.systemOperationEvent.count({
+        where: {
+          status: 'RESOLVED',
+          metadata: { path: ['resolutionType'], equals: 'MANUAL_ACKNOWLEDGMENT' },
+        },
+      }),
+      this.prisma.systemOperationEvent.count({
+        where: {
+          status: 'RESOLVED',
+          metadata: { path: ['resolutionType'], equals: 'VERIFIED_TECHNICAL_RECOVERY' },
+        },
+      }),
+      this.prisma.systemOperationEvent.count({
+        where: { category: 'BACKGROUND_JOB', status: { in: ['FAILED', 'RETRYING'] } },
       }),
       this.prisma.troubleshootingOperation.findMany({
         orderBy: { createdAt: 'desc' },
@@ -170,19 +250,84 @@ export class TroubleshootingService {
       }),
     ]);
 
+    const annotateEvent = <
+      T extends {
+        id: string;
+        category: string;
+        operationName: string;
+        status: string;
+        sanitizedMessage: string;
+        metadata: unknown;
+        requestId: string | null;
+        resolvedAt: Date | null;
+        createdAt: Date;
+      },
+    >(
+      event: T,
+    ) => {
+      const ageMs = Math.max(0, nowMs - event.createdAt.getTime());
+      const ageHours = Math.round((ageMs / 3_600_000) * 10) / 10;
+      const isOpen = event.status === 'FAILED' || event.status === 'RETRYING';
+      const isRecent = event.createdAt >= activeCutoff;
+      const lifecycle = !isOpen
+        ? 'RESOLVED_HISTORICAL'
+        : isRecent
+          ? 'ACTIVE_INCIDENT'
+          : 'HISTORICAL_UNRESOLVED';
+      const metaObj =
+        event.metadata && typeof event.metadata === 'object' && !Array.isArray(event.metadata)
+          ? (event.metadata as Record<string, unknown>)
+          : null;
+      const resolutionType =
+        typeof metaObj?.['resolutionType'] === 'string' ? metaObj['resolutionType'] : null;
+      const resolutionReason =
+        typeof metaObj?.['resolutionReason'] === 'string' ? metaObj['resolutionReason'] : null;
+      return {
+        ...event,
+        lifecycle,
+        isHistorical: !isRecent || !isOpen,
+        ageHours,
+        resolutionType,
+        resolutionReason,
+      };
+    };
+
+    const annotatedOpenIncidents = openApiIncidents.map(annotateEvent);
+    const annotatedHistoricalErrors = recentErrors.map(annotateEvent);
+
     return {
       backend: {
         status: 'Healthy' as const,
         environment: this.config.get<string>('NODE_ENV') ?? 'development',
         appVersion: this.config.get<string>('APP_VERSION') ?? '0.1.0',
-        uptimeSeconds: Math.floor((Date.now() - this.startedAt) / 1000),
+        uptimeSeconds: Math.floor((nowMs - this.startedAt) / 1000),
       },
       database: {
         status: dbUp ? ('Healthy' as const) : ('Unavailable' as const),
         latencyMs: dbLatencyMs,
       },
       integrations: this.integrations.getIntegrationsHealth(),
-      recentApiErrors: recentErrors,
+      activeIncidents: annotatedOpenIncidents,
+      historicalErrors: annotatedHistoricalErrors,
+      errorSummary: {
+        recentErrorsCount,
+        activeRecentCount,
+        unresolvedHistoricalCount,
+        confirmedOngoingCount: totalOpenIncidents,
+        resolvedHistoricalCount,
+        manualAcknowledgmentCount,
+        verifiedRecoveryCount,
+        totalOpenIncidents,
+        failedBackgroundCount,
+        windowHours: 24,
+        displayLimits: {
+          activeIncidentsLimit: 40,
+          historicalErrorsLimit: 40,
+          backgroundJobsLimit: 20,
+          activeTruncated: totalOpenIncidents > annotatedOpenIncidents.length,
+        },
+      },
+      recentApiErrors: annotatedHistoricalErrors,
       failedBackgroundOperations: failedBackgroundJobs,
       recentRepairOperations: recentOperations.map((op) => ({
         id: op.id,
@@ -826,9 +971,11 @@ export class TroubleshootingService {
     return { actions: REPAIR_ACTION_CATALOG };
   }
 
-  async previewRepairAction(actionKey: string, targetId?: string) {
+  async previewRepairAction(actionKey: string, targetOrDto?: string | PreviewRepairActionDto) {
     const def = REPAIR_ACTION_CATALOG.find((a) => a.key === actionKey);
     if (!def) throw new NotFoundException('Unknown repair action');
+    const targetId = typeof targetOrDto === 'string' ? targetOrDto : targetOrDto?.targetId;
+    const rawIncidentIds = typeof targetOrDto === 'object' && targetOrDto !== null ? targetOrDto.incidentIds : undefined;
     if (def.requiresTargetId && !targetId) {
       throw new BadRequestException(`${def.targetLabel ?? 'targetId'} is required for ${actionKey}`);
     }
@@ -946,8 +1093,8 @@ export class TroubleshootingService {
             lessonId: lesson.id,
             currentStatus: lesson.videoProcessingStatus,
             description: hasRef
-              ? `Will query Mux API and reconcile lesson "${lesson.title}" (${lesson.videoProcessingStatus}).`
-              : `Lesson "${lesson.title}" has no Mux upload or asset reference to sync.`,
+              ? `Will query the video streaming service and reconcile lesson "${lesson.title}" (${lesson.videoProcessingStatus}).`
+              : `Lesson "${lesson.title}" has no video upload or asset reference to sync.`,
           },
         };
       }
@@ -991,7 +1138,39 @@ export class TroubleshootingService {
           action: def,
           impactPreview: {
             affectedCount: Math.min(count, 20),
-            description: `Will re-poll Mux status for up to ${Math.min(count, 20)} lesson(s) in UPLOADING/PROCESSING/FAILED state.`,
+            description: `Will re-poll video processing status for up to ${Math.min(count, 20)} lesson(s) in UPLOADING/PROCESSING/FAILED state.`,
+          },
+        };
+      }
+      case 'resolve_acknowledged_incidents': {
+        const selectedIds = Array.from(new Set((rawIncidentIds ?? []).map((id) => id.trim()).filter(Boolean)));
+        if (selectedIds.length === 0) {
+          throw new BadRequestException('Explicitly selected incidentIds are required.');
+        }
+        const [matchingOpen, totalOpen] = await Promise.all([
+          this.prisma.systemOperationEvent.findMany({
+            where: {
+              id: { in: selectedIds },
+              category: { in: ['API_ERROR', 'BACKGROUND_JOB', 'INTEGRATION'] },
+              status: { in: ['FAILED', 'RETRYING'] },
+            },
+            select: { id: true, operationName: true, status: true },
+          }),
+          this.prisma.systemOperationEvent.count({
+            where: {
+              category: { in: ['API_ERROR', 'BACKGROUND_JOB', 'INTEGRATION'] },
+              status: { in: ['FAILED', 'RETRYING'] },
+            },
+          }),
+        ]);
+        const remainingOpenCount = Math.max(0, totalOpen - matchingOpen.length);
+        return {
+          action: def,
+          impactPreview: {
+            affectedCount: matchingOpen.length,
+            selectedIncidentIds: matchingOpen.map((m) => m.id),
+            remainingOpenCount,
+            description: `Will resolve ${matchingOpen.length} explicitly selected open incident(s) while preserving ${remainingOpenCount} unselected active incident(s) and full audit history.`,
           },
         };
       }
@@ -1008,6 +1187,9 @@ export class TroubleshootingService {
   ) {
     const def = REPAIR_ACTION_CATALOG.find((a) => a.key === actionKey);
     if (!def) throw new NotFoundException('Unknown repair action');
+    if (actionKey === 'resolve_acknowledged_incidents' && actor.role !== 'SUPER_ADMIN') {
+      throw new ForbiddenException('Super Admin authorization is required to resolve error incidents.');
+    }
     if (def.requiresTargetId && !dto.targetId) {
       throw new BadRequestException(`${def.targetLabel ?? 'targetId'} is required`);
     }
@@ -1027,7 +1209,10 @@ export class TroubleshootingService {
       }
     }
 
-    const preview = await this.previewRepairAction(actionKey, dto.targetId);
+    const preview = await this.previewRepairAction(actionKey, {
+      targetId: dto.targetId,
+      incidentIds: dto.incidentIds,
+    });
     const now = new Date();
     let executionResult: Record<string, unknown> = {};
     let rollbackData: Record<string, unknown> | null = null;
@@ -1186,9 +1371,9 @@ export class TroubleshootingService {
         lesson.muxPlaybackPolicy === 'signed'
       ) {
         if (!configInspection.enabled) {
-          detail = 'Playback assets exist locally, but MUX_ENABLED is false.';
+          detail = 'Playback assets exist locally, but the video streaming service is disabled.';
         } else if (!configInspection.signingKeyValid) {
-          detail = 'Mux signing key is invalid or unconfigured.';
+          detail = 'Video playback signing key is invalid or unconfigured.';
         } else {
           await this.mux.createSignedPlaybackAccess(lesson.muxPlaybackId, 120);
           tokenMintable = true;
@@ -1228,6 +1413,101 @@ export class TroubleshootingService {
         syncedCount,
         failedCount,
       };
+    } else if (actionKey === 'resolve_acknowledged_incidents') {
+      const selectedIds = Array.from(new Set((dto.incidentIds ?? []).map((id) => id.trim()).filter(Boolean)));
+      if (selectedIds.length === 0) {
+        throw new BadRequestException('Explicitly selected incidentIds are required.');
+      }
+      const trimmedReason = dto.reason?.trim() ?? '';
+      if (trimmedReason.length < 5) {
+        throw new BadRequestException('A resolution reason of at least 5 characters is required.');
+      }
+      const resolutionType = dto.resolutionType ?? 'MANUAL_ACKNOWLEDGMENT';
+
+      const atomicOutcome = await this.prisma.$transaction(async (tx) => {
+        const openEvents = await tx.systemOperationEvent.findMany({
+          where: {
+            id: { in: selectedIds },
+            category: { in: ['API_ERROR', 'BACKGROUND_JOB', 'INTEGRATION'] },
+            status: { in: ['FAILED', 'RETRYING'] },
+          },
+          select: { id: true, status: true, metadata: true },
+        });
+        if (openEvents.length === 0) {
+          throw new BadRequestException('No open FAILED or RETRYING incidents matched the selected IDs.');
+        }
+
+        const resolvedIds: string[] = [];
+        for (const ev of openEvents) {
+          const prevMeta =
+            ev.metadata && typeof ev.metadata === 'object' && !Array.isArray(ev.metadata)
+              ? (ev.metadata as Record<string, unknown>)
+              : {};
+          await tx.systemOperationEvent.update({
+            where: { id: ev.id },
+            data: {
+              status: 'RESOLVED',
+              resolvedAt: now,
+              metadata: {
+                ...prevMeta,
+                resolutionType,
+                resolutionReason: trimmedReason,
+                acknowledgedByUserId: actor.id,
+                resolvedAt: now.toISOString(),
+              } as unknown as Prisma.InputJsonValue,
+            },
+          });
+          resolvedIds.push(ev.id);
+        }
+
+        const resultSummary = {
+          resolvedCount: resolvedIds.length,
+          resolvedIncidentIds: resolvedIds,
+          resolutionType,
+          reason: trimmedReason,
+          resolvedAt: now.toISOString(),
+          historyPreserved: true,
+        };
+
+        const op = await tx.troubleshootingOperation.create({
+          data: {
+            actionKey,
+            targetType: 'system_operation_events',
+            targetId: resolvedIds.length === 1 ? resolvedIds[0] : null,
+            idempotencyKey: dto.idempotencyKey ?? null,
+            actorUserId: actor.id,
+            status: 'COMPLETED',
+            impactPreview: preview.impactPreview as unknown as Prisma.InputJsonValue,
+            executionResult: resultSummary as unknown as Prisma.InputJsonValue,
+            requestId,
+          },
+        });
+
+        await this.audit.record(
+          {
+            actorUserId: actor.id,
+            actorRole: actor.role,
+            actionType: 'TROUBLESHOOT_RESOLVE_ACKNOWLEDGED_INCIDENTS',
+            targetResource: 'system_operation_events',
+            targetId: resolvedIds.length === 1 ? resolvedIds[0] : op.id,
+            previousValues: openEvents.map((e) => ({ id: e.id, status: e.status })),
+            updatedValues: resultSummary,
+            result: 'SUCCESS',
+            requestId,
+          },
+          tx,
+        );
+
+        return {
+          operationId: op.id,
+          idempotentReplay: false,
+          status: op.status,
+          executionResult: resultSummary,
+          canRollback: false,
+        };
+      });
+
+      return atomicOutcome;
     }
 
     const op = await this.prisma.troubleshootingOperation.create({

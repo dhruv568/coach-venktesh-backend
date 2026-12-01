@@ -1,8 +1,10 @@
 import { SmartOtpProvider } from './smart-otp.provider.js';
 import { randomInt, createHash, timingSafeEqual } from 'node:crypto';
-import { Injectable, HttpException, HttpStatus, UnauthorizedException } from '@nestjs/common';
+import { Inject, Injectable, HttpException, HttpStatus, Optional, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../database/prisma.service.js';
+
+export const OTP_HTTP_TRANSPORT = Symbol('OTP_HTTP_TRANSPORT');
 
 export interface OtpChallengeResult { challengeId: string; expiresAt: string; resendAt: string; devOtp?: string }
 export interface VerifiedChallenge { phone: string; metadata?: { signUp?: boolean; name?: string; email?: string } | null }
@@ -11,9 +13,15 @@ export interface VerifiedChallenge { phone: string; metadata?: { signUp?: boolea
 export class OtpService {
   private readonly provider?: SmartOtpProvider;
   private readonly isTest: boolean;
-  constructor(private readonly database: PrismaService, config: ConfigService) {
+  constructor(
+    private readonly database: PrismaService,
+    config: ConfigService,
+    @Optional() @Inject(OTP_HTTP_TRANSPORT) transport?: typeof fetch,
+  ) {
     const env = config.getOrThrow<string>('NODE_ENV');
-    this.isTest = env === 'test'; if (!this.isTest) this.provider = new SmartOtpProvider(config);
+    const useRemoteProvider = env !== 'test' || Boolean(transport);
+    this.isTest = !useRemoteProvider;
+    if (useRemoteProvider) this.provider = new SmartOtpProvider(config, transport ?? fetch);
   }
   private hashCode(id: string, code: string) { return createHash('sha256').update(`${id}:${code}`).digest('hex'); }
   async createChallenge(phone: string, metadata?: VerifiedChallenge['metadata']): Promise<OtpChallengeResult> {
@@ -23,10 +31,10 @@ export class OtpService {
       if(this.provider) {
         const latest=await tx.otpChallenge.findFirst({where:{phone},orderBy:{createdAt:'desc'}});
         const recent=await tx.otpChallenge.count({where:{phone,createdAt:{gt:new Date(now.getTime()-3600000)}}});
-        if((latest && latest.resendAt>now)||recent>=5) throw new HttpException('Request limit reached',429);
+        if((latest && latest.resendAt>now)||recent>=5) throw new HttpException({ code: 'OTP_RATE_LIMITED', message: 'Too many OTP requests. Please wait before requesting another code.' }, 429);
       }
       const existing = await tx.otpChallenge.findFirst({ where: { phone, consumedAt: null, expiresAt: { gt: now }, resendAt: { gt: now } }, orderBy: { createdAt: 'desc' } });
-      if (existing) throw new HttpException('Please wait before requesting another code', HttpStatus.TOO_MANY_REQUESTS);
+      if (existing) throw new HttpException({ code: 'OTP_RATE_LIMITED', message: 'Please wait before requesting another code.' }, HttpStatus.TOO_MANY_REQUESTS);
       // Resending revokes older challenges. The hash is finalized before commit.
       await tx.otpChallenge.updateMany({ where: { phone, consumedAt: null }, data: { consumedAt: now } });
       if(this.provider) {
@@ -46,7 +54,7 @@ export class OtpService {
       const challenge = await tx.otpChallenge.create({ data: { phone, codeHash: 'pending', expiresAt, resendAt, metadata: metadata ? JSON.parse(JSON.stringify(metadata)) : undefined } });
       await tx.otpChallenge.update({ where: { id: challenge.id }, data: { codeHash: this.hashCode(challenge.id, code) } });
       return { challengeId: challenge.id, expiresAt: expiresAt.toISOString(), resendAt: resendAt.toISOString(), ...(this.isTest ? { devOtp: code } : {}) };
-    }, {timeout:10000});
+    }, {timeout:12000});
     if ('error' in result) throw result.error;
     return result;
   }
@@ -54,37 +62,43 @@ export class OtpService {
     const result = await this.database.$transaction(async tx => {
       if(this.provider) {
         const target=await tx.otpChallenge.findUnique({where:{id:challengeId},select:{phone:true}});
-        if(!target) throw new UnauthorizedException();
+        if(!target) throw new UnauthorizedException({ code: 'OTP_CHALLENGE_INVALID', message: 'Invalid or expired verification challenge. Please request a new code.' });
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${'otp-request:'+target.phone}, 0))`;
       }
       // A row lock serializes attempt counting and one-time consumption across processes.
       await tx.$executeRaw`SELECT id FROM otp_challenges WHERE id = ${challengeId}::uuid FOR UPDATE`;
       try {
         const challenge = await tx.otpChallenge.findUnique({ where: { id: challengeId } });
-        if (!challenge || challenge.consumedAt) throw new UnauthorizedException('Invalid or expired verification challenge');
+        if (!challenge || challenge.consumedAt) throw new UnauthorizedException({ code: 'OTP_CHALLENGE_INVALID', message: 'Invalid or expired verification challenge. Please request a new code.' });
         const now = new Date();
-        if (now >= challenge.expiresAt) throw new UnauthorizedException('Verification code has expired');
-        if (challenge.attempts >= challenge.maxAttempts) throw new UnauthorizedException('Maximum verification attempts exceeded');
+        if (now >= challenge.expiresAt) throw new UnauthorizedException({ code: 'OTP_EXPIRED', message: 'Verification code has expired. Please request a new code.' });
+        if (challenge.attempts >= challenge.maxAttempts) throw new UnauthorizedException({ code: 'OTP_MAX_ATTEMPTS', message: 'Maximum verification attempts exceeded. Please request a new code.' });
         if(this.provider) {
-          if(challenge.codeHash!=='smart-otp') throw new UnauthorizedException();
-          await tx.otpChallenge.update({where:{id:challengeId},data:{attempts:{increment:1}}});
-          try { await this.provider.verify(challenge.phone,code); } catch(error) { return {error}; }
-          if(new Date()>=challenge.expiresAt) throw new UnauthorizedException();
+          if(challenge.codeHash!=='smart-otp') throw new UnauthorizedException({ code: 'OTP_CHALLENGE_INVALID', message: 'Invalid or expired verification challenge. Please request a new code.' });
+          try {
+            await this.provider.verify(challenge.phone,code);
+          } catch(error) {
+            if (error instanceof UnauthorizedException) {
+              await tx.otpChallenge.update({where:{id:challengeId},data:{attempts:{increment:1}}});
+            }
+            return {error};
+          }
+          if(new Date()>=challenge.expiresAt) throw new UnauthorizedException({ code: 'OTP_EXPIRED', message: 'Verification code has expired. Please request a new code.' });
         } else {
         const expected = Buffer.from(challenge.codeHash, 'hex'), candidate = Buffer.from(this.hashCode(challengeId, code), 'hex');
         if (expected.length !== candidate.length || !timingSafeEqual(expected, candidate)) {
           await tx.otpChallenge.update({ where: { id: challengeId }, data: { attempts: { increment: 1 } } });
-          throw new UnauthorizedException('Invalid verification code');
+          throw new UnauthorizedException({ code: 'OTP_INVALID', message: 'Invalid verification code. Please check the 6-digit code and try again.' });
         }
         }
         await tx.otpChallenge.update({ where: { id: challengeId }, data: { consumedAt: now } });
         return { phone: challenge.phone, metadata: challenge.metadata as VerifiedChallenge['metadata'] };
       } catch (error) {
         // Return expected rejection so failed-attempt increments commit, then throw outside.
-        if (error instanceof UnauthorizedException) return { error };
+        if (error instanceof UnauthorizedException || error instanceof HttpException) return { error };
         throw error;
       }
-    }, { timeout: 10000 });
+    }, { timeout: 12000 });
     if ('error' in result) throw result.error;
     return result;
   }

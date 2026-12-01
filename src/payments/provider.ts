@@ -179,13 +179,13 @@ export class LiveRazorpayProvider extends RazorpayGatewayProvider {
 export function configuredProvider(env: NodeJS.ProcessEnv, factory?: RazorpayClientFactory): PaymentProvider {
   const inspection = inspectRazorpayConfiguration(env);
   if (!inspection.enabled) {
-    throw new ServiceUnavailableException();
+    throw new ServiceUnavailableException('Service Unavailable: payment gateway is not active');
   }
 
   const providerName = normalizePaymentProviderName(env.PAYMENT_PROVIDER ?? '');
   if (inspection.environment === 'production') {
     if (!inspection.liveExecutionAllowed || inspection.mode !== 'live' || providerName !== 'razorpay') {
-      throw new ServiceUnavailableException();
+      throw new ServiceUnavailableException('Service Unavailable: payment gateway configuration is incomplete');
     }
     return new LiveRazorpayProvider(
       (env.RAZORPAY_KEY_ID ?? '').trim(),
@@ -196,13 +196,13 @@ export function configuredProvider(env: NodeJS.ProcessEnv, factory?: RazorpayCli
   }
 
   if (inspection.keyIdPrefix === 'rzp_live_' || providerName === 'razorpay') {
-    throw new ServiceUnavailableException();
+    throw new ServiceUnavailableException('Service Unavailable: live payment gateway is not allowed in this environment');
   }
   if (providerName === 'mock') {
     return new MockProvider();
   }
   if (!inspection.liveExecutionAllowed || inspection.mode !== 'sandbox' || providerName !== 'razorpay-test') {
-    throw new ServiceUnavailableException();
+    throw new ServiceUnavailableException('Service Unavailable: payment gateway configuration is incomplete');
   }
   return new SandboxProvider(
     (env.RAZORPAY_KEY_ID ?? '').trim(),

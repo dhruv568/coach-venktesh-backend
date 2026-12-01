@@ -724,7 +724,7 @@ export class AdminController {
     @Param('actionKey') actionKey: string,
     @Body() dto: PreviewRepairActionDto,
   ) {
-    return this.troubleshooting.previewRepairAction(actionKey, dto.targetId);
+    return this.troubleshooting.previewRepairAction(actionKey, dto);
   }
 
   @Post('troubleshooting/actions/:actionKey/execute')

@@ -75,12 +75,18 @@ export class AuthService {
         ? await this.database.otpChallenge.findUnique({ where: { id: dto.challengeId }, select: { phone: true } }).catch(() => null)
         : null;
       if (challenge?.phone) {
+        const status = error instanceof HttpException ? error.getStatus() : 500;
         const msg = error instanceof Error ? error.message : 'OTP_FAILED';
-        const reason = msg.includes('expired')
-          ? 'OTP_EXPIRED'
-          : msg.includes('Maximum')
-            ? 'OTP_MAX_ATTEMPTS'
-            : 'INVALID_OTP';
+        const reason =
+          status === 429
+            ? 'OTP_RATE_LIMITED'
+            : status >= 500
+              ? 'OTP_SERVICE_UNAVAILABLE'
+              : msg.includes('expired')
+                ? 'OTP_EXPIRED'
+                : msg.includes('Maximum')
+                  ? 'OTP_MAX_ATTEMPTS'
+                  : 'INVALID_OTP';
         await this.recordAuthFailure(challenge.phone, reason);
       }
       throw error;

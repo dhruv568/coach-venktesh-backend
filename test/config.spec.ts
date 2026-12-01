@@ -12,10 +12,17 @@ test('development/test configuration is explicit and localhost by default', () =
   assert.equal(config.CORS_ALLOWED_ORIGINS, '');
 });
 test('missing/invalid configuration fails without revealing supplied values', () => {
-  for (const change of [ { NODE_ENV: 'unknown' }, { NODE_ENV: undefined }, { PORT: '0' }, { PORT: '65536' }, { PORT: '3000oops' }, { DATABASE_URL: '' }, { DATABASE_URL: 'https://host/db' }, { DATABASE_URL: 'postgresql://host/db' }, { CORS_ALLOWED_ORIGINS: '*' }, { CORS_ALLOWED_ORIGINS: 'https://example.test/path' }, { BIND_HOST: 'public-host' } ]) {
+  for (const change of [
+    { NODE_ENV: 'unknown' }, { NODE_ENV: undefined }, { PORT: '0' }, { PORT: '65536' }, { PORT: '3000oops' },
+    { DATABASE_URL: '' }, { DATABASE_URL: 'https://host/db' }, { DATABASE_URL: 'postgresql://host/db' },
+    { DATABASE_POOL_MAX: '0' }, { DATABASE_POOL_MAX: '51' }, { DATABASE_POOL_MAX: 'abc' },
+    { DATABASE_CONNECTION_TIMEOUT_MS: '500' }, { DATABASE_QUERY_TIMEOUT_MS: '999' },
+    { CORS_ALLOWED_ORIGINS: '*' }, { CORS_ALLOWED_ORIGINS: 'https://example.test/path' }, { BIND_HOST: 'public-host' },
+  ]) {
     assert.throws(() => validateEnvironment({ ...valid, ...change }));
   }
   assert.throws(() => validateEnvironment({ ...valid, DATABASE_URL: 'SECRET_MARKER' }), error => error instanceof Error && !error.message.includes('SECRET_MARKER'));
+  assert.equal(validateEnvironment({ ...valid, DATABASE_POOL_MAX: '8', DATABASE_CONNECTION_TIMEOUT_MS: '5000' }).NODE_ENV, 'test');
 });
 test('production rejects insecure database and CORS settings', () => {
   assert.throws(() => validateEnvironment({ ...valid, NODE_ENV: 'production' }));

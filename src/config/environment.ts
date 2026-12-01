@@ -1,5 +1,5 @@
 import { plainToInstance } from 'class-transformer';
-import { IsIn, IsInt, IsString, Max, Min, validateSync } from 'class-validator';
+import { IsIn, IsInt, IsOptional, IsString, Max, Min, validateSync } from 'class-validator';
 import { classifyRazorpayKeyPrefix, normalizePaymentProviderName } from '../payments/razorpay-config.js';
 
 class Environment {
@@ -12,11 +12,29 @@ class Environment {
   @IsString()
   DATABASE_URL!: string;
 
+  @IsOptional() @IsInt() @Min(1) @Max(50)
+  DATABASE_POOL_MAX?: number;
+
+  @IsOptional() @IsInt() @Min(1000) @Max(30000)
+  DATABASE_CONNECTION_TIMEOUT_MS?: number;
+
+  @IsOptional() @IsInt() @Min(1000) @Max(60000)
+  DATABASE_QUERY_TIMEOUT_MS?: number;
+
+  @IsOptional() @IsInt() @Min(1000) @Max(60000)
+  DATABASE_IDLE_TIMEOUT_MS?: number;
+
   @IsString()
   CORS_ALLOWED_ORIGINS!: string;
 
   @IsIn(['127.0.0.1', '0.0.0.0', '::1'])
   BIND_HOST!: string;
+}
+
+function parseOptionalInt(value: unknown): unknown {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) return Number(value.trim());
+  return value;
 }
 
 function validatePaymentSettings(input: Record<string, unknown>, nodeEnv: 'development' | 'test' | 'production'): void {
@@ -69,6 +87,10 @@ export function validateEnvironment(input: Record<string, unknown>): Environment
     NODE_ENV: input['NODE_ENV'],
     PORT: typeof input['PORT'] === 'string' && /^\d+$/.test(input['PORT']) ? Number(input['PORT']) : input['PORT'],
     DATABASE_URL: input['DATABASE_URL'],
+    DATABASE_POOL_MAX: parseOptionalInt(input['DATABASE_POOL_MAX']),
+    DATABASE_CONNECTION_TIMEOUT_MS: parseOptionalInt(input['DATABASE_CONNECTION_TIMEOUT_MS']),
+    DATABASE_QUERY_TIMEOUT_MS: parseOptionalInt(input['DATABASE_QUERY_TIMEOUT_MS']),
+    DATABASE_IDLE_TIMEOUT_MS: parseOptionalInt(input['DATABASE_IDLE_TIMEOUT_MS']),
     CORS_ALLOWED_ORIGINS: input['CORS_ALLOWED_ORIGINS'] ?? '',
     BIND_HOST: input['BIND_HOST'] ?? '127.0.0.1',
   });

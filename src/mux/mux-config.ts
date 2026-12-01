@@ -121,8 +121,8 @@ export function inspectMuxConfiguration(config: ConfigService): MuxConfigInspect
       signingKeyValid: false,
       webhookSecretConfigured: false,
       status: 'Not Configured',
-      issues: ['Mux credentials are not configured.'],
-      summary: 'Mux credentials not configured yet.',
+      issues: ['Video streaming credentials are not configured.'],
+      summary: 'Video streaming is not configured yet.',
     };
   }
 
@@ -140,6 +140,12 @@ export function inspectMuxConfiguration(config: ConfigService): MuxConfigInspect
 
   const status: MuxConfigInspection['status'] = fullyReady ? 'Healthy' : 'Degraded';
 
+  const sanitizedSummary = fullyReady
+    ? 'Video streaming service and signed playback are active.'
+    : !credentialsConfigured || !signingKeyConfigured || !signingKeyValid || !webhookSecretConfigured
+      ? 'Video streaming service configuration is incomplete.'
+      : 'Video streaming service is currently disabled.';
+
   return {
     enabled: values.enabled,
     credentialsConfigured,
@@ -149,8 +155,6 @@ export function inspectMuxConfiguration(config: ConfigService): MuxConfigInspect
     webhookSecretConfigured,
     status,
     issues,
-    summary: fullyReady
-      ? 'Mux SDK, RSA signing key, and webhook verification are configured and active.'
-      : issues[0] ?? 'Mux configuration incomplete.',
+    summary: sanitizedSummary,
   };
 }

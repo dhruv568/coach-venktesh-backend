@@ -20,6 +20,12 @@ const SAFE_AUTH_ERROR_CODES = new Set([
   'FEATURE_DISABLED',
   'MAINTENANCE_MODE',
   'UPDATE_REQUIRED',
+  'OTP_INVALID',
+  'OTP_EXPIRED',
+  'OTP_MAX_ATTEMPTS',
+  'OTP_CHALLENGE_INVALID',
+  'OTP_RATE_LIMITED',
+  'OTP_SERVICE_UNAVAILABLE',
 ]);
 
 export type ServerErrorHook = (entry: { statusCode: number; path: string; requestId?: string }) => void;
