@@ -25,8 +25,16 @@ export class CommerceService {
   }
   async products(courseId?: string, liveSessionId?: string) {
     if ((!courseId && !liveSessionId) || (courseId && liveSessionId)) throw new BadRequestException();
-    const products = await this.db.billingProduct.findMany({ where: { active: true, ...(courseId ? { courseId, course: { publicationStatus: 'PUBLISHED' } } : { liveSessionId, liveSession: { publicationStatus: 'PUBLISHED', sessionStatus: 'SCHEDULED', startAt: { gt: new Date() } } }) } });
-    return products.map(p => ({ ...p, checkoutAvailable: this.verifier.isAvailable(p.provider as Store) }));
+    const products = await this.db.billingProduct.findMany({ include: { course: true, liveSession: true }, where: { active: true, ...(courseId ? { courseId, course: { publicationStatus: 'PUBLISHED' } } : { liveSessionId, liveSession: { publicationStatus: 'PUBLISHED', sessionStatus: 'SCHEDULED', startAt: { gt: new Date() } } }) } });
+    return products.map(({ course, liveSession, ...p }) => {
+      const item = course ?? liveSession;
+      const validPrice = item && ['INR', 'USD', 'EUR', 'GBP', 'CAD', 'AUD', 'SGD'].includes(p.currency) && p.amountMinor > 0 && p.amountMinor === item.priceMinor && p.currency === item.currency;
+      const validKind = !(p.liveSessionId || course?.validityDays) || p.purchaseKind === 'CONSUMABLE';
+      const checkoutUnavailableReason = !this.verifier.isAvailable(p.provider as Store) ? 'STORE_NOT_CONFIGURED'
+        : !validPrice ? 'PRICE_CONFIGURATION' : !validKind ? 'PRODUCT_TYPE_CONFIGURATION'
+          : liveSession && liveSession.accessType !== 'PAID' ? 'ITEM_UNAVAILABLE' : null;
+      return { ...p, checkoutAvailable: checkoutUnavailableReason === null, checkoutUnavailableReason };
+    });
   }
   async create(userId: string, productId: string, key: string) {
     return this.db.$transaction(async tx => {

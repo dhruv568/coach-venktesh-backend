@@ -185,3 +185,22 @@ test('non-UUID restore account token fails closed and old live refund preserves 
   const refundedItem = hist.find((h) => h.id === olderOrder.id);
   assert.equal(refundedItem?.paymentStatus, 'REFUNDED');
 });
+
+
+test('checkout listing rejects price/type misconfiguration before creating an order', async () => {
+  const product = await db.billingProduct.findUniqueOrThrow({ where: { id: courseProduct } });
+  try {
+    await db.billingProduct.update({ where: { id: courseProduct }, data: { amountMinor: 1 } });
+    let listed = await commerce.products(courseId);
+    assert.equal(listed.find(p => p.id === courseProduct)?.checkoutUnavailableReason, 'PRICE_CONFIGURATION');
+    await db.billingProduct.update({ where: { id: courseProduct }, data: { amountMinor: product.amountMinor, purchaseKind: 'NON_CONSUMABLE' } });
+    listed = await commerce.products(courseId);
+    assert.equal(listed.find(p => p.id === courseProduct)?.checkoutUnavailableReason, 'PRODUCT_TYPE_CONFIGURATION');
+    const disabled = new CommerceService(db, new UnconfiguredStoreVerifier(), new NotificationHooksService(db));
+    listed = await disabled.products(courseId);
+    assert.equal(listed.find(p => p.id === courseProduct)?.checkoutAvailable, false);
+    assert.equal(listed.find(p => p.id === courseProduct)?.checkoutUnavailableReason, 'STORE_NOT_CONFIGURED');
+  } finally {
+    await db.billingProduct.update({ where: { id: courseProduct }, data: { amountMinor: product.amountMinor, purchaseKind: product.purchaseKind } });
+  }
+});

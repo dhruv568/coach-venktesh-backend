@@ -3,7 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { AppStoreServerAPIClient, Environment, SignedDataVerifier } from '@apple/app-store-server-library';
 import { GoogleAuth, OAuth2Client } from 'google-auth-library';
 import { readFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, createPrivateKey } from 'node:crypto';
 import { StoreVerifier, type Store, type VerifiedPurchase } from './store-verifier.js';
 
 /** Only two-decimal configured currencies are accepted by this release. */
@@ -31,14 +31,23 @@ export class PlatformStoreVerifier extends StoreVerifier {
       const keyId = config.get<string>('APPLE_IAP_KEY_ID');
       const issuer = config.get<string>('APPLE_IAP_ISSUER_ID');
       const roots = config.get<string>('APPLE_ROOT_CERT_FILES');
-      if (bundle && key && keyId && issuer && roots) {
+      const appId = Number(config.get<string>('APPLE_APP_ID'));
+      if (bundle && key && keyId && issuer && roots && (this.mode !== 'live' || (Number.isSafeInteger(appId) && appId > 0))) {
         const environment = this.mode === 'sandbox' ? Environment.SANDBOX : Environment.PRODUCTION;
         this.apple = { api: new AppStoreServerAPIClient(readFileSync(key, 'utf8'), keyId, issuer, bundle, environment),
           signatures: new SignedDataVerifier(roots.split(';').map(p => readFileSync(p.trim())), true, environment, bundle, config.get<string>('APPLE_APP_ID') ? Number(config.get<string>('APPLE_APP_ID')) : undefined) };
       }
+    } catch { this.apple = undefined; }
+    // One platform's missing files must not disable the other platform.
+    try {
       const credentials = config.get<string>('GOOGLE_PLAY_CREDENTIALS_FILE');
-      if (credentials && config.get<string>('GOOGLE_PLAY_PACKAGE_NAME')) this.google = new GoogleAuth({ keyFile: credentials, scopes: ['https://www.googleapis.com/auth/androidpublisher'] });
-    } catch { this.apple = undefined; this.google = undefined; }
+      if (credentials && config.get<string>('GOOGLE_PLAY_PACKAGE_NAME')) {
+        const account = JSON.parse(readFileSync(credentials, 'utf8')) as Record<string, unknown>;
+        if (account.type !== 'service_account' || typeof account.client_email !== 'string' || typeof account.private_key !== 'string') return;
+        createPrivateKey(account.private_key);
+        this.google = new GoogleAuth({ keyFile: credentials, scopes: ['https://www.googleapis.com/auth/androidpublisher'] });
+      }
+    } catch { this.google = undefined; }
   }
   override isAvailable(store: Store): boolean { return store === 'apple' ? !!this.apple : !!this.google; }
   override async verify(store: Store, proof: string): Promise<VerifiedPurchase> {
