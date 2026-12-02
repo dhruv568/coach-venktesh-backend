@@ -1,6 +1,10 @@
 import { plainToInstance } from 'class-transformer';
 import { IsIn, IsInt, IsOptional, IsString, Max, Min, validateSync } from 'class-validator';
 import { classifyRazorpayKeyPrefix, normalizePaymentProviderName } from '../payments/razorpay-config.js';
+import {
+  isSupportedBackendDistributionMode,
+  normalizeDistributionChannel,
+} from '../payments/distribution-config.js';
 
 class Environment {
   @IsIn(['development', 'test', 'production'])
@@ -80,6 +84,14 @@ function validatePaymentSettings(input: Record<string, unknown>, nodeEnv: 'devel
       }
     }
   }
+  const rawDistribution =
+    typeof input['DISTRIBUTION_CHANNEL'] === 'string' ? input['DISTRIBUTION_CHANNEL'].trim() : '';
+  if (rawDistribution) {
+    const normalizedDistribution = normalizeDistributionChannel(rawDistribution);
+    if (!isSupportedBackendDistributionMode(normalizedDistribution)) {
+      throw new Error('DISTRIBUTION_CHANNEL must be one of direct_apk, google_play, app_store, or multi');
+    }
+  }
 }
 
 export function validateEnvironment(input: Record<string, unknown>): Environment {
@@ -123,6 +135,11 @@ export function validateEnvironment(input: Record<string, unknown>): Environment
     'MYPROFUNNELS_OTP_EXPIRY',
     'SUPER_ADMIN_PHONE', 'ADMIN_RECENT_AUTH_MINUTES', 'APP_VERSION',
     'PAYMENT_PROVIDER', 'PAYMENTS_ENABLED', 'RAZORPAY_KEY_ID', 'RAZORPAY_KEY_SECRET', 'RAZORPAY_WEBHOOK_SECRET',
+    'DISTRIBUTION_CHANNEL',
+    'STORE_BILLING_ENABLED', 'STORE_BILLING_MODE', 'STORE_BILLING_LIVE_APPROVED',
+    'GOOGLE_PLAY_CREDENTIALS_FILE', 'GOOGLE_PLAY_PACKAGE_NAME', 'GOOGLE_RTDN_AUDIENCE', 'GOOGLE_RTDN_SERVICE_ACCOUNT',
+    'APPLE_BUNDLE_ID', 'APPLE_IAP_KEY_FILE', 'APPLE_IAP_KEY_ID', 'APPLE_IAP_ISSUER_ID', 'APPLE_ROOT_CERT_FILES', 'APPLE_APP_ID',
+    'RECEIPT_TAX_INFORMATION',
     'MUX_ENABLED', 'MUX_TOKEN_ID', 'MUX_TOKEN_SECRET', 'MUX_ENVIRONMENT_ID',
     'MUX_SIGNING_KEY_ID', 'MUX_SIGNING_PRIVATE_KEY', 'MUX_WEBHOOK_SECRET',
     'FIREBASE_ENABLED', 'GOOGLE_APPLICATION_CREDENTIALS',

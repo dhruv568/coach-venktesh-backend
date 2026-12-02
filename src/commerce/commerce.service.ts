@@ -5,6 +5,10 @@ import { PrismaService } from '../database/prisma.service.js';
 import { StoreVerifier, type Store } from './store-verifier.js';
 import { NotificationHooksService } from '../notifications/notification-hooks.service.js';
 import type { Prisma } from '../generated/prisma/client.js';
+import {
+  computeOrderPaymentStatus,
+  createPurchaseReceiptIfMissing,
+} from '../payments/payment-status.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -79,24 +83,107 @@ export class CommerceService {
   }
   async get(userId: string, id: string) {
     await this.ensureReceipt(id, userId);
-    const order = await this.db.paymentOrder.findFirst({ where: { id, userId }, include: { reservation: true, receipt: true, billingProduct: true, transactions: { include: { refunds: true } } } });
+    const order = await this.db.paymentOrder.findFirst({
+      where: { id, userId },
+      include: {
+        reservation: true,
+        receipt: true,
+        billingProduct: true,
+        course: { select: { id: true, title: true } },
+        liveSession: { select: { id: true, title: true, startAt: true } },
+        booking: {
+          select: {
+            id: true,
+            status: true,
+            expiresAt: true,
+            startAt: true,
+            service: { select: { title: true } },
+          },
+        },
+        transactions: { include: { refunds: true } },
+      },
+    });
     if (!order) throw new NotFoundException();
-    return { ...order, paymentStatus: order.transactions.some(t => t.refunds.some(r => r.status === 'PROCESSED')) ? 'REFUNDED' : order.status };
+    return {
+      ...order,
+      titleSnapshot:
+        order.titleSnapshot ??
+        order.course?.title ??
+        order.liveSession?.title ??
+        order.booking?.service?.title ??
+        null,
+      paymentStatus: computeOrderPaymentStatus(order),
+    };
   }
   async ensureReceipt(id: string, userId?: string) {
     return this.db.$transaction(async tx => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`receipt:${id}`}, 0))`;
-      const order = await tx.paymentOrder.findFirst({ where: { id, ...(userId ? { userId } : {}) }, include: { receipt: true, booking: { include: { service: { select: { title: true } } } }, transactions: { where: { status: 'CAPTURED', verifiedAt: { not: null } }, orderBy: { createdAt: 'asc' } } } });
+      const order = await tx.paymentOrder.findFirst({
+        where: { id, ...(userId ? { userId } : {}) },
+        include: {
+          receipt: true,
+          course: { select: { title: true } },
+          liveSession: { select: { title: true } },
+          booking: { include: { service: { select: { title: true } } } },
+          transactions: { where: { status: 'CAPTURED', verifiedAt: { not: null } }, orderBy: { createdAt: 'asc' } },
+        },
+      });
       if (!order) throw new NotFoundException();
-      if (order.receipt || !order.verifiedAt || order.status !== 'CAPTURED' || !order.fulfilledAt || order.purpose !== 'BOOKING') return;
+      if (order.receipt || !order.verifiedAt || order.status !== 'CAPTURED' || !order.fulfilledAt) return;
       const transaction = order.transactions[0];
       if (!transaction || transaction.amountMinor !== order.amountMinor || transaction.currency !== order.currency) return;
-      await tx.purchaseReceipt.create({ data: { orderId: id, number: `CV-${order.verifiedAt.getUTCFullYear()}-${randomUUID()}`, issuedAt: order.verifiedAt, title: order.booking?.service.title ?? 'Consultation', customerLabel: `Customer ${order.userId.slice(-8)}`, amountMinor: transaction.amountMinor, currency: transaction.currency, paymentReference: transaction.providerPaymentId, taxInformation: this.config?.get<string>('RECEIPT_TAX_INFORMATION')?.slice(0, 500) || null } });
+      const title =
+        order.titleSnapshot ??
+        order.course?.title ??
+        order.liveSession?.title ??
+        order.booking?.service.title ??
+        'Purchase';
+      await createPurchaseReceiptIfMissing(tx, {
+        orderId: id,
+        userId: order.userId,
+        issuedAt: order.verifiedAt,
+        title,
+        amountMinor: transaction.amountMinor,
+        currency: transaction.currency,
+        paymentReference: transaction.providerPaymentId,
+        taxInformation: this.config?.get<string>('RECEIPT_TAX_INFORMATION'),
+      });
     });
   }
   async history(userId: string) {
-    const orders = await this.db.paymentOrder.findMany({ where: { userId }, include: { reservation: true, receipt: true, billingProduct: true, transactions: { include: { refunds: true } } }, orderBy: { createdAt: 'desc' }, take: 100 });
-    return orders.map(order => ({ ...order, paymentStatus: order.transactions.some(t => t.refunds.some(r => r.status === 'PROCESSED')) ? 'REFUNDED' : order.status }));
+    const orders = await this.db.paymentOrder.findMany({
+      where: { userId },
+      include: {
+        reservation: true,
+        receipt: true,
+        billingProduct: true,
+        course: { select: { id: true, title: true } },
+        liveSession: { select: { id: true, title: true, startAt: true } },
+        booking: {
+          select: {
+            id: true,
+            status: true,
+            expiresAt: true,
+            startAt: true,
+            service: { select: { title: true } },
+          },
+        },
+        transactions: { include: { refunds: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+    const now = new Date();
+    return orders.map(order => ({
+      ...order,
+      titleSnapshot:
+        order.titleSnapshot ??
+        order.course?.title ??
+        order.liveSession?.title ??
+        order.booking?.service?.title ??
+        null,
+      paymentStatus: computeOrderPaymentStatus(order, now),
+    }));
   }
   async cancel(userId: string, id: string) {
     return this.db.$transaction(async tx => {

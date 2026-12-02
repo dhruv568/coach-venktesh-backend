@@ -14,6 +14,8 @@ import { maskPhone } from '../auth/permissions.js';
 import { AuditService } from './audit.service.js';
 import { IntegrationsHealthService } from './integrations-health.service.js';
 import { inspectRazorpayConfiguration } from '../payments/razorpay-config.js';
+import { inspectDistributionConfiguration } from '../payments/distribution-config.js';
+import { computeOrderPaymentStatus } from '../payments/payment-status.js';
 import { AvailabilityService } from '../bookings/availability.service.js';
 import { ZoomService } from '../zoom/zoom.service.js';
 import { FirebaseAdminService } from '../notifications/firebase-admin.service.js';
@@ -1540,11 +1542,14 @@ export class AdminOperationsService {
       ...(query.search
         ? {
             OR: [
+              { titleSnapshot: { contains: query.search, mode: 'insensitive' } },
               { providerOrderId: { contains: query.search, mode: 'insensitive' } },
+              { receipt: { number: { contains: query.search, mode: 'insensitive' } } },
               { transactions: { some: { providerPaymentId: { contains: query.search, mode: 'insensitive' } } } },
               { user: { phone: { contains: query.search, mode: 'insensitive' } } },
               { user: { profile: { is: { name: { contains: query.search, mode: 'insensitive' } } } } },
               { course: { title: { contains: query.search, mode: 'insensitive' } } },
+              { liveSession: { title: { contains: query.search, mode: 'insensitive' } } },
             ],
           }
         : {}),
@@ -1559,6 +1564,8 @@ export class AdminOperationsService {
       pendingCount,
       failedCount,
       reconCount,
+      refundedOrdersCount,
+      refundedAgg,
     ] = await Promise.all([
       this.prisma.paymentOrder.findMany({
         where,
@@ -1567,9 +1574,20 @@ export class AdminOperationsService {
         take: pageSize,
         include: {
           user: { select: { id: true, phone: true, profile: { select: { name: true } } } },
-          booking: { select: { id: true, status: true, paymentStatus: true, startAt: true } },
+          booking: {
+            select: {
+              id: true,
+              status: true,
+              paymentStatus: true,
+              startAt: true,
+              expiresAt: true,
+              service: { select: { title: true } },
+            },
+          },
           course: { select: { id: true, title: true } },
           liveSession: { select: { id: true, title: true } },
+          reservation: { select: { status: true, expiresAt: true } },
+          receipt: { select: { id: true, number: true, issuedAt: true } },
           transactions: {
             orderBy: { createdAt: 'desc' },
             select: {
@@ -1581,6 +1599,17 @@ export class AdminOperationsService {
               status: true,
               verifiedAt: true,
               createdAt: true,
+              refunds: {
+                orderBy: { createdAt: 'desc' },
+                select: {
+                  id: true,
+                  amountMinor: true,
+                  reason: true,
+                  status: true,
+                  providerRefundId: true,
+                  createdAt: true,
+                },
+              },
             },
           },
         },
@@ -1599,6 +1628,7 @@ export class AdminOperationsService {
           status: true,
           bookingId: true,
           courseId: true,
+          liveSessionId: true,
           createdAt: true,
           updatedAt: true,
         },
@@ -1610,19 +1640,29 @@ export class AdminOperationsService {
           status: 'CAPTURED',
           verifiedAt: { not: null },
           fulfilledAt: { not: null },
+          transactions: { none: { refunds: { some: { status: 'PROCESSED' } } } },
         },
         _count: { _all: true },
         _sum: { amountMinor: true },
       }),
-      this.prisma.paymentOrder.count({ where: { status: 'PENDING' } }),
+      this.prisma.paymentOrder.count({ where: { status: 'PENDING', cancelledAt: null } }),
       this.prisma.paymentOrder.count({ where: { status: 'FAILED' } }),
       this.prisma.paymentOrder.count({ where: { status: 'RECONCILIATION_REQUIRED' } }),
+      this.prisma.paymentOrder.count({
+        where: { transactions: { some: { refunds: { some: { status: 'PROCESSED' } } } } },
+      }),
+      this.prisma.paymentRefund.aggregate({
+        where: { status: 'PROCESSED' },
+        _sum: { amountMinor: true },
+      }),
     ]);
 
     const razorpay = inspectRazorpayConfiguration(this.config);
+    const distribution = inspectDistributionConfiguration(this.config);
     const capturedCount = capturedAgg.reduce((sum, entry) => sum + entry._count._all, 0);
     const inrCapturedMinor =
       capturedAgg.find((entry) => entry.currency === 'INR')?._sum.amountMinor ?? 0;
+    const now = new Date();
 
     return {
       livePaymentsEnabled: razorpay.liveExecutionAllowed,
@@ -1633,6 +1673,9 @@ export class AdminOperationsService {
         summary: razorpay.summary,
         keyIdPrefix: razorpay.keyIdPrefix,
         webhookConfigured: razorpay.webhookSecretConfigured,
+        distributionChannel: distribution.channel,
+        directApkDigitalCheckoutEnabled: distribution.razorpayDigitalCheckoutAllowed,
+        storeBillingEnabled: distribution.storeBillingEnabled,
       },
       summary: {
         totalOrders: totalAll,
@@ -1640,6 +1683,8 @@ export class AdminOperationsService {
         pendingCount,
         failedCount,
         reconciliationRequiredCount: reconCount,
+        refundedCount: refundedOrdersCount,
+        refundedVolumeMinor: refundedAgg._sum.amountMinor ?? 0,
         capturedVolumeMinor: inrCapturedMinor,
         currency: 'INR',
         volumeByCurrency: capturedAgg.map((entry) => ({
@@ -1656,9 +1701,20 @@ export class AdminOperationsService {
         amountMinor: o.amountMinor,
         currency: o.currency,
         status: o.status,
+        paymentStatus: computeOrderPaymentStatus(o, now),
+        titleSnapshot:
+          o.titleSnapshot ??
+          o.course?.title ??
+          o.liveSession?.title ??
+          o.booking?.service?.title ??
+          null,
+        cancelledAt: o.cancelledAt,
+        expiresAt: o.expiresAt ?? o.reservation?.expiresAt ?? o.booking?.expiresAt ?? null,
         verifiedAt: o.verifiedAt,
         fulfilledAt: o.fulfilledAt,
         createdAt: o.createdAt,
+        receipt: o.receipt,
+        reservation: o.reservation,
         user: {
           id: o.user.id,
           name: o.user.profile?.name ?? 'Guest',

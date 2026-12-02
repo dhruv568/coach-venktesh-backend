@@ -14,7 +14,25 @@ export interface PaymentProvider {
   order(reference: string, amount: number, currency: string): Promise<string>;
   verifyCheckout(order: string, payment: string, signature: string): void;
   verifyWebhook(body: Buffer, signature: string): void;
-  fetch(payment: string): Promise<{ order: string; payment: string; amount: number; currency: string; status: string }>;
+  fetch(payment: string): Promise<{
+    order: string;
+    payment: string;
+    amount: number;
+    currency: string;
+    status: string;
+    refundStatus?: string;
+    amountRefunded?: number;
+  }>;
+  fetchRefund?(
+    refundId: string,
+    paymentId?: string,
+  ): Promise<{
+    id: string;
+    paymentId: string;
+    amount: number;
+    currency: string;
+    status: string;
+  } | null>;
 }
 
 export interface RazorpayClientLike {
@@ -34,6 +52,20 @@ export interface RazorpayClientLike {
       currency: string;
       status: string;
       captured?: boolean;
+      refund_status?: string | null;
+      amount_refunded?: number | string | null;
+    }>;
+  };
+  refunds?: {
+    fetch(
+      refundId: string,
+      params?: { payment_id?: string },
+    ): Promise<{
+      id: string;
+      payment_id?: string | null;
+      amount: number | string;
+      currency?: string | null;
+      status: string;
     }>;
   };
 }
@@ -169,10 +201,42 @@ abstract class RazorpayGatewayProvider implements PaymentProvider {
         amount: Number(result.amount),
         currency: String(result.currency ?? ''),
         status: normalizedStatus,
+        ...(typeof result.refund_status === 'string' ? { refundStatus: result.refund_status } : {}),
+        ...(result.amount_refunded !== undefined && result.amount_refunded !== null
+          ? { amountRefunded: Number(result.amount_refunded) }
+          : {}),
       };
     } catch (err) {
       if (err instanceof ServiceUnavailableException) throw err;
       throw new ServiceUnavailableException('Payment provider verification failed');
+    }
+  }
+
+  async fetchRefund(refundId: string, paymentId?: string) {
+    if (!/^rfnd_[A-Za-z0-9]+$/.test(refundId)) {
+      throw new ForbiddenException();
+    }
+    if (!this.sdk.refunds?.fetch) {
+      return null;
+    }
+    try {
+      const result = await withGatewayTimeout(
+        this.sdk.refunds.fetch(refundId, paymentId ? { payment_id: paymentId } : undefined),
+        this.timeoutMs,
+      );
+      if (!result || typeof result.id !== 'string') {
+        throw new ServiceUnavailableException();
+      }
+      return {
+        id: result.id,
+        paymentId: typeof result.payment_id === 'string' ? result.payment_id : '',
+        amount: Number(result.amount),
+        currency: String(result.currency ?? ''),
+        status: String(result.status ?? ''),
+      };
+    } catch (err) {
+      if (err instanceof ServiceUnavailableException || err instanceof ForbiddenException) throw err;
+      throw new ServiceUnavailableException('Payment provider refund verification failed');
     }
   }
 }

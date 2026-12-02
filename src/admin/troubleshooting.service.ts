@@ -16,6 +16,7 @@ import { MuxService } from '../mux/mux.service.js';
 import { ZoomService } from '../zoom/zoom.service.js';
 import { FirebaseAdminService } from '../notifications/firebase-admin.service.js';
 import { inspectRazorpayConfiguration } from '../payments/razorpay-config.js';
+import { inspectDistributionConfiguration } from '../payments/distribution-config.js';
 import type { ExecuteRepairActionDto, PreviewRepairActionDto } from './admin.dto.js';
 
 export interface RepairActionDefinition {
@@ -950,6 +951,7 @@ export class TroubleshootingService {
 
     return {
       configuration,
+      distribution: inspectDistributionConfiguration(this.config),
       liveExecutionAllowed: configuration.liveExecutionAllowed,
       summary: {
         pendingCount: statusCounts['PENDING'] ?? 0,
@@ -999,7 +1001,14 @@ export class TroubleshootingService {
       }
       case 'reconcile_verified_enrollments': {
         const orders = await this.prisma.paymentOrder.findMany({
-          where: { purpose: 'COURSE', status: 'CAPTURED', verifiedAt: { not: null }, fulfilledAt: { not: null }, courseId: { not: null } },
+          where: {
+            purpose: 'COURSE',
+            status: 'CAPTURED',
+            verifiedAt: { not: null },
+            fulfilledAt: { not: null },
+            courseId: { not: null },
+            transactions: { none: { refunds: { some: { status: 'PROCESSED' } } } },
+          },
           select: { id: true, userId: true, courseId: true },
         });
         const active = await this.prisma.enrollment.findMany({
@@ -1236,7 +1245,14 @@ export class TroubleshootingService {
     } else if (actionKey === 'reconcile_verified_enrollments') {
       const reconciled = await this.prisma.$transaction(async (tx) => {
         const orders = await tx.paymentOrder.findMany({
-          where: { purpose: 'COURSE', status: 'CAPTURED', verifiedAt: { not: null }, fulfilledAt: { not: null }, courseId: { not: null } },
+          where: {
+            purpose: 'COURSE',
+            status: 'CAPTURED',
+            verifiedAt: { not: null },
+            fulfilledAt: { not: null },
+            courseId: { not: null },
+            transactions: { none: { refunds: { some: { status: 'PROCESSED' } } } },
+          },
           select: { id: true, userId: true, courseId: true, validityDaysSnapshot: true, fulfilledAt: true },
         });
         const createdIds: string[] = [];

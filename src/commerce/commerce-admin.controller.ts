@@ -10,6 +10,7 @@ import { CurrentUser } from '../auth/decorators/current-user.decorator.js';
 import { PrismaService } from '../database/prisma.service.js';
 import type { User, Prisma } from '../generated/prisma/client.js';
 import { receiptPdf } from './receipt.js';
+import { computeOrderPaymentStatus } from '../payments/payment-status.js';
 class ProductDto {
   @IsIn(['NON_CONSUMABLE', 'CONSUMABLE']) purchaseKind!: string;
   @IsIn(['apple', 'google-play']) provider!: string;
@@ -45,11 +46,38 @@ export class CommerceAdminController {
   @Get('orders') async orders(@Query() q: LedgerQuery) {
     const where: Prisma.PaymentOrderWhereInput = { purpose: q.purpose, status: q.status,
       ...(q.search ? { OR: [{ titleSnapshot: { contains: q.search, mode: 'insensitive' } }, { receipt: { number: { contains: q.search, mode: 'insensitive' } } }, { transactions: { some: { providerPaymentId: { contains: q.search, mode: 'insensitive' } } } }] } : {}) };
-    const [items, total] = await Promise.all([this.db.paymentOrder.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (q.page - 1) * 25, take: 25, include: { receipt: true, reservation: true, transactions: { include: { refunds: true } } } }), this.db.paymentOrder.count({ where })]);
+    const [rawItems, total] = await Promise.all([
+      this.db.paymentOrder.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip: (q.page - 1) * 25,
+        take: 25,
+        include: {
+          receipt: true,
+          reservation: true,
+          course: { select: { title: true } },
+          liveSession: { select: { title: true } },
+          booking: { select: { status: true, expiresAt: true, service: { select: { title: true } } } },
+          transactions: { include: { refunds: true } },
+        },
+      }),
+      this.db.paymentOrder.count({ where }),
+    ]);
+    const now = new Date();
+    const items = rawItems.map(o => ({
+      ...o,
+      titleSnapshot: o.titleSnapshot ?? o.course?.title ?? o.liveSession?.title ?? o.booking?.service?.title ?? null,
+      paymentStatus: computeOrderPaymentStatus(o, now),
+    }));
     return { items, total, page: q.page };
   }
   @Get('metrics') async metrics() {
-    const verified = { status: 'CAPTURED' as const, verifiedAt: { not: null }, fulfilledAt: { not: null } };
+    const verified = {
+      status: 'CAPTURED' as const,
+      verifiedAt: { not: null },
+      fulfilledAt: { not: null },
+      transactions: { none: { refunds: { some: { status: 'PROCESSED' } } } },
+    };
     const [coursePurchases, enrollments, bookings, pendingVerification, revenue, sessions, enrolledStudents] = await Promise.all([
       this.db.paymentOrder.count({ where: { ...verified, purpose: 'COURSE' } }),
       this.db.enrollment.count({ where: { enrollmentStatus: 'ACTIVE', OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] } }),
@@ -63,9 +91,17 @@ export class CommerceAdminController {
   }
   @Get('orders/:id/receipt.pdf') async receipt(@Param('id', ParseUUIDPipe) id: string, @Res() res: Response) {
     await this.commerce.ensureReceipt(id);
-    const order = await this.db.paymentOrder.findUnique({ where: { id }, include: { receipt: true, transactions: { include: { refunds: true } } } });
+    const order = await this.db.paymentOrder.findUnique({
+      where: { id },
+      include: {
+        receipt: true,
+        reservation: true,
+        booking: { select: { status: true, expiresAt: true } },
+        transactions: { include: { refunds: true } },
+      },
+    });
     if (!order?.receipt) throw new NotFoundException();
-    const paymentStatus = order.transactions.some(t => t.refunds.some(r => r.status === 'PROCESSED')) ? 'REFUNDED' : order.status;
+    const paymentStatus = computeOrderPaymentStatus(order);
     res.setHeader('Content-Type', 'application/pdf'); res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Content-Disposition', `attachment; filename="${order.receipt.number}.pdf"`);
     res.send(await receiptPdf(order.receipt, paymentStatus));

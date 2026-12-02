@@ -9,22 +9,40 @@ import {
   ParseUUIDPipe,
   Post,
   Req,
+  Res,
   UseGuards,
 } from '@nestjs/common';
 import type { RawBodyRequest } from '@nestjs/common';
-import type { Request } from 'express';
-import { IsUUID, Matches } from 'class-validator';
+import type { Request, Response } from 'express';
+import { IsIn, IsOptional, IsUUID, Matches } from 'class-validator';
 import { AuthGuard } from '../auth/guards/auth.guard.js';
 import { CurrentUser } from '../auth/decorators/current-user.decorator.js';
 import type { User } from '../generated/prisma/client.js';
 import { PaymentsService } from './payments.service.js';
 
 class CreateOrder {
+  @IsOptional()
+  @IsIn(['BOOKING', 'COURSE', 'LIVE_SESSION'])
+  purpose?: 'BOOKING' | 'COURSE' | 'LIVE_SESSION';
+
+  @IsOptional()
   @IsUUID()
-  bookingId!: string;
+  bookingId?: string;
+
+  @IsOptional()
+  @IsUUID()
+  courseId?: string;
+
+  @IsOptional()
+  @IsUUID()
+  liveSessionId?: string;
 
   @Matches(/^[a-zA-Z0-9_-]{8,128}$/)
   idempotencyKey!: string;
+
+  @IsOptional()
+  @IsIn(['direct_apk', 'google_play', 'app_store'])
+  distributionChannel?: 'direct_apk' | 'google_play' | 'app_store';
 }
 
 class VerifyOrder {
@@ -44,6 +62,11 @@ export class PaymentsStatusController {
   status() {
     return this.payments.getGatewayStatus();
   }
+
+  @Get('capabilities')
+  capabilities() {
+    return this.payments.getCapabilities();
+  }
 }
 
 @Controller('payments/orders')
@@ -53,7 +76,7 @@ export class PaymentsController {
 
   @Post()
   create(@CurrentUser() user: User, @Body() input: CreateOrder) {
-    return this.payments.create(user.id, input.bookingId, input.idempotencyKey);
+    return this.payments.create(user.id, input);
   }
 
   @Get()
@@ -73,6 +96,24 @@ export class PaymentsController {
     @Body() input: VerifyOrder,
   ) {
     return this.payments.verify(user.id, id, input.paymentId, input.signature);
+  }
+
+  @Post(':id/cancel')
+  cancel(@CurrentUser() user: User, @Param('id', ParseUUIDPipe) id: string) {
+    return this.payments.cancel(user.id, id);
+  }
+
+  @Get(':id/receipt.pdf')
+  async receipt(
+    @CurrentUser() user: User,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Res() res: Response,
+  ) {
+    const { number, pdf } = await this.payments.receiptPdfBuffer(user.id, id);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Disposition', `attachment; filename="${number}.pdf"`);
+    res.send(pdf);
   }
 }
 

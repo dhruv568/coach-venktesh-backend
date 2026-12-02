@@ -861,6 +861,7 @@ model PaymentOrder {
   reservation SeatReservation?
   receipt PurchaseReceipt?
   cancelledAt DateTime? @db.Timestamptz(6)
+  expiresAt DateTime? @db.Timestamptz(6)
   validityDaysSnapshot Int?
   titleSnapshot String? @db.VarChar(200)
   id              String               @id @default(uuid()) @db.Uuid
